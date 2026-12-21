@@ -73,5 +73,7 @@ export function patchAnnotation(list: Annotation[], id: string, patch: Annotatio
 
 /** Append `reply` to the thread of the annotation with `id`. */
 export function appendReply(list: Annotation[], id: string, reply: Reply): Annotation[] {
-  return list.map((a) => (a.id === id ? { ...a, replies: [...(a.replies ?? []), reply] } : a));
+  // The user answering a resolved comment reopens it, as the store does.
+  const reopen = reply.author === "user" ? { status: "open" as const, resolvedBy: undefined, resolvedAt: undefined } : {};
+  return list.map((a) => (a.id === id ? { ...a, ...reopen, replies: [...(a.replies ?? []), reply] } : a));
 }

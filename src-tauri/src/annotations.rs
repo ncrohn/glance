@@ -511,14 +511,18 @@ pub fn apply_reply(a: &mut Annotation, author: &str, text: &str, at: &str) {
     a.replies.push(Reply { author: author.into(), text: text.into(), created_at: at.into() });
 }
 
-/// Append a user reply to one annotation by id under lock. Errors when the id
-/// is not in the store.
+/// Append a user reply to one annotation by id under lock. A resolved comment is
+/// reopened, so Claude's default (open) list includes the reply. Errors when the
+/// id is not in the store.
 #[tauri::command]
 pub fn add_reply(doc_path: String, id: String, text: String) -> Result<(), String> {
     let now = now_iso8601();
     let found = mutate_store(&doc_path, |s| match s.annotations.iter_mut().find(|a| a.id == id) {
         Some(a) => {
             apply_reply(a, "user", &text, &now);
+            a.status = "open".into();
+            a.resolved_by = None;
+            a.resolved_at = None;
             Some(a.number)
         }
         None => None,
@@ -944,6 +948,15 @@ mod tests {
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(on_disk.contains("\"replies\""), "{on_disk}");
         assert!(on_disk.contains("\"createdAt\""), "{on_disk}");
+        mutate_store(doc, |s| {
+            s.annotations[0].status = "resolved".into();
+            s.annotations[0].resolved_by = Some("claude".into());
+            s.annotations[0].resolved_at = Some("t".into());
+        })
+        .unwrap();
+        add_reply(doc.into(), "a".into(), "not yet".into()).unwrap();
+        let a = &read_store(doc).unwrap().annotations[0];
+        assert_eq!((a.status.as_str(), &a.resolved_by, &a.resolved_at), ("open", &None, &None));
         let err = add_reply(doc.into(), "missing".into(), "x".into()).unwrap_err();
         assert!(err.contains("missing"), "{err}");
     }

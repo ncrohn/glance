@@ -496,6 +496,23 @@ exit 0
     TEMPLATE.replace("__MCP_BIN__", &sh_quote(mcp_bin))
 }
 
+/// The hook script for turns that end without a `Stop` (Claude Code only). Runs
+/// `glance-mcp --idle` with the hook event JSON on stdin, so Glance stops
+/// showing the session as listening. Always exits 0.
+pub fn idle_hook_script(mcp_bin: &str) -> String {
+    const TEMPLATE: &str = r#"#!/bin/sh
+# Glance turn-end hook (Interrupt, StopFailure, SessionEnd). Tells Glance this
+# session's turn ended without a Stop, so nothing is waiting for the user's
+# saves and comments. stdin (the hook event JSON) is passed straight through to
+# glance-mcp. Always exits 0.
+if [ -x __MCP_BIN__ ]; then
+  __MCP_BIN__ --idle >/dev/null 2>&1 || true
+fi
+exit 0
+"#;
+    TEMPLATE.replace("__MCP_BIN__", &sh_quote(mcp_bin))
+}
+
 /// The `command` strings of a hooks entry's inner `hooks[]` list. Only those
 /// strings are decoded: a field `serde_json::Value` can't hold (`1e400`, a lone
 /// surrogate) must not hide our entry, or setup would add a second one.
@@ -1038,7 +1055,8 @@ fn guidance_uninstall_plan(path: PathBuf) -> Result<Plan, String> {
 }
 
 /// The files Glance writes into a client's skill dir.
-const SKILL_FILES: [&str; 5] = ["SKILL.md", "open-md-hook.sh", "pending-hook.sh", "guard-hook.sh", "wait-hook.sh"];
+const SKILL_FILES: [&str; 6] =
+    ["SKILL.md", "open-md-hook.sh", "pending-hook.sh", "guard-hook.sh", "wait-hook.sh", "idle-hook.sh"];
 /// Records the SHA-1 of each file Glance wrote into the skill dir, so remove
 /// deletes only those files, and only while they are unchanged.
 const SKILL_MANIFEST: &str = ".glance-manifest.json";
@@ -1090,6 +1108,7 @@ fn legacy_skill_file(name: &str, contents: &str) -> bool {
         "pending-hook.sh" => contents.starts_with("#!/bin/sh\n# Glance pending-comments hook (UserPromptSubmit)."),
         "guard-hook.sh" => contents.starts_with("#!/bin/sh\n# Glance unsaved-edit guard (PreToolUse)."),
         "wait-hook.sh" => contents.starts_with("#!/bin/sh\n# Glance wake waiter (Stop, asyncRewake)."),
+        "idle-hook.sh" => contents.starts_with("#!/bin/sh\n# Glance turn-end hook (Interrupt, StopFailure, SessionEnd)."),
         _ => false,
     }
 }
@@ -1213,11 +1232,37 @@ const CLAUDE_SETTINGS_FILE: &str = "~/.claude/settings.json";
 /// 1,800 s idle disconnect, and 30 s over the waiter's own 1,740 s limit.
 const WAIT_HOOK_TIMEOUT: &str = "1770";
 
+/// The events that end a turn without a `Stop`, each with the Claude Code version
+/// that added it. Before 2.1.101 Claude Code ignored all of settings.json over one
+/// event name it didn't know, so an event is only registered when the installed
+/// version is known to have it.
+const IDLE_EVENTS: [(&str, [u32; 3]); 3] =
+    [("Interrupt", [2, 1, 335]), ("StopFailure", [2, 1, 78]), ("SessionEnd", [1, 0, 85])];
+
+/// The Claude Code version last used here, from `~/.claude.json`: it records the
+/// release whose notes it showed, or the one that ran onboarding. `None` when it
+/// says neither.
+fn claude_version(home: &Path) -> Option<[u32; 3]> {
+    let text = std::fs::read_to_string(home.join(".claude.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    ["lastReleaseNotesSeen", "lastOnboardingVersion"].iter().find_map(|key| {
+        let mut parts = v.get(key)?.as_str()?.split('.').map(|p| p.parse::<u32>().ok());
+        Some([parts.next()??, parts.next()??, parts.next()??])
+    })
+}
+
 /// Add the Claude-only hooks to Claude's hooks install `plan`: the unsaved-edit
-/// guard (`guard-hook.sh`, a `PreToolUse` entry for `Write|Edit`) and the wake
-/// waiter (`wait-hook.sh`, a `Stop` entry with `asyncRewake`), both scripts in
-/// the skill manifest. Codex keeps the shared plan as is.
-fn with_claude_guard(plan: Plan, skill_dir: &Path, settings_path: &Path, bins: &Binaries) -> Result<Plan, String> {
+/// guard (`guard-hook.sh`, a `PreToolUse` entry for `Write|Edit`), the wake
+/// waiter (`wait-hook.sh`, a `Stop` entry with `asyncRewake`) and the turn-end
+/// hook (`idle-hook.sh`, under each of [`IDLE_EVENTS`] that `version` has), all scripts in the
+/// skill manifest. Codex keeps the shared plan as is.
+fn with_claude_guard(
+    plan: Plan,
+    skill_dir: &Path,
+    settings_path: &Path,
+    bins: &Binaries,
+    version: Option<[u32; 3]>,
+) -> Result<Plan, String> {
     let Plan::Write(mut writes) = plan else { return Ok(plan) };
     let guard_path = skill_dir.join("guard-hook.sh");
     let guard_cmds = hook_commands(&guard_path);
@@ -1244,6 +1289,19 @@ fn with_claude_guard(plan: Plan, skill_dir: &Path, settings_path: &Path, bins: &
         &as_strs(&wait_cmds[1..]),
         &[("asyncRewake", "true"), ("timeout", WAIT_HOOK_TIMEOUT)],
     )?;
+    let idle_path = skill_dir.join("idle-hook.sh");
+    let idle_cmds = hook_commands(&idle_path);
+    for (event, _) in IDLE_EVENTS.iter().filter(|(_, since)| version.is_some_and(|v| v >= *since)) {
+        settings.contents = merge_settings_hook_in(
+            &settings.contents,
+            CLAUDE_SETTINGS_FILE,
+            event,
+            None,
+            &idle_cmds[0],
+            &as_strs(&idle_cmds[1..]),
+        )?;
+    }
+    let idle = FileWrite { path: idle_path, contents: idle_hook_script(&bins.mcp_bin), executable: true };
     let guard = FileWrite { path: guard_path, contents: guard_hook_script(&bins.mcp_bin), executable: true };
     let wait = FileWrite { path: wait_path, contents: wait_hook_script(&bins.mcp_bin), executable: true };
     let manifest_path = skill_dir.join(SKILL_MANIFEST);
@@ -1252,10 +1310,12 @@ fn with_claude_guard(plan: Plan, skill_dir: &Path, settings_path: &Path, bins: &
         let mut ours: Vec<&FileWrite> = writes.iter().filter(|w| w.path.parent() == Some(skill_dir)).collect();
         ours.push(&guard);
         ours.push(&wait);
+        ours.push(&idle);
         manifest_write(skill_dir, &ours)
     };
     let at = writes.iter().position(|w| w.path == settings_path).unwrap_or(writes.len());
     writes.insert(at, manifest);
+    writes.insert(at, idle);
     writes.insert(at, wait);
     writes.insert(at, guard);
     Ok(Plan::Write(writes))
@@ -1305,7 +1365,7 @@ impl ClientAdapter for ClaudeAdapter {
         let skill_dir = home.join(".claude").join("skills").join("glance");
         let settings_path = home.join(".claude").join("settings.json");
         let plan = hooks_install_plan(&skill_dir, settings_path.clone(), CLAUDE_SETTINGS_FILE, "Write", bins)?;
-        with_claude_guard(plan, &skill_dir, &settings_path, bins)
+        with_claude_guard(plan, &skill_dir, &settings_path, bins, claude_version(home))
     }
 
     fn mcp_uninstall(&self, home: &Path) -> Result<Plan, String> {
@@ -1340,7 +1400,13 @@ impl ClientAdapter for ClaudeAdapter {
         let base = after_guard.clone().unwrap_or(base);
         let wait_cmds = hook_commands(&skill_dir.join("wait-hook.sh"));
         let after_wait = remove_settings_hook_for(&base, "Stop", &as_strs(&wait_cmds), CLAUDE_SETTINGS_FILE)?;
-        match after_wait.or(after_guard).or(shared) {
+        let mut next = after_wait.or(after_guard).or(shared);
+        let idle_cmds = hook_commands(&skill_dir.join("idle-hook.sh"));
+        for (event, _) in IDLE_EVENTS {
+            let after = remove_settings_hook_for(next.as_ref().unwrap_or(&base), event, &as_strs(&idle_cmds), CLAUDE_SETTINGS_FILE)?;
+            next = after.or(next);
+        }
+        match next {
             None => Ok(Plan::AlreadyDone("No Glance hook entries to remove.".to_string())),
             Some(next) => Ok(rewrite(settings_path, next, "Removed Glance's hooks from ~/.claude/settings.json.".to_string())),
         }
@@ -2008,7 +2074,10 @@ mod tests {
             app_bin: "/Applications/Glance.app/Contents/MacOS/glance".to_string(),
         };
         let writes = plan_writes(ClaudeAdapter.open_hook(&home, &bins).unwrap());
-        assert_eq!(writes.len(), 6);
+        assert_eq!(writes.len(), 7);
+        let idle = writes.iter().find(|w| w.path.ends_with("idle-hook.sh")).expect("idle-hook.sh write");
+        assert!(idle.executable);
+        assert!(idle.contents.contains("'/Applications/Glance.app/Contents/MacOS/glance-mcp' --idle"));
         let wait = writes.iter().find(|w| w.path.ends_with("wait-hook.sh")).expect("wait-hook.sh write");
         assert!(wait.executable);
         assert!(wait.contents.contains("exec '/Applications/Glance.app/Contents/MacOS/glance-mcp' --wait"));
@@ -2017,7 +2086,7 @@ mod tests {
         assert!(guard.contents.contains("'/Applications/Glance.app/Contents/MacOS/glance-mcp' --guard"));
         let manifest = writes.iter().find(|w| w.path.ends_with(SKILL_MANIFEST)).expect("a manifest write");
         let files: serde_json::Value = serde_json::from_str(&manifest.contents).unwrap();
-        for name in ["open-md-hook.sh", "pending-hook.sh", "guard-hook.sh", "wait-hook.sh"] {
+        for name in ["open-md-hook.sh", "pending-hook.sh", "guard-hook.sh", "wait-hook.sh", "idle-hook.sh"] {
             assert!(files["files"][name].is_string(), "{name} in manifest");
         }
         let open = writes.iter().find(|w| w.path.ends_with("open-md-hook.sh")).expect("open-md-hook.sh write");
@@ -2107,6 +2176,48 @@ mod tests {
         assert_eq!(stop.len(), 1);
         assert_eq!(stop[0]["hooks"][0]["command"], "/badge.sh");
         assert!(!skill_dir.exists());
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn claude_idle_hook_installs_once_per_event_and_remove_takes_it_out() {
+        let home = tmp_home("claude-idle");
+        let bins = Binaries { mcp_bin: "/bin/glance-mcp".to_string(), app_bin: "/bin/glance".to_string() };
+        let settings_path = home.join(".claude").join("settings.json");
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        std::fs::write(&settings_path, r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"/bye.sh"}]}]}}"#).unwrap();
+        let read = || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap() };
+        let ours = |event: &str| read()["hooks"][event].to_string().contains("idle-hook.sh");
+        // Only events the installed Claude Code knows; none when its version is unknown.
+        for (config, expected) in [
+            ("{}", [false, false, false]),
+            (r#"{"lastReleaseNotesSeen":"2.1.77"}"#, [false, false, true]),
+            (r#"{"lastReleaseNotesSeen":"2.1.334"}"#, [false, true, true]),
+            (r#"{"lastOnboardingVersion":"2.1.335"}"#, [true, true, true]),
+        ] {
+            std::fs::write(home.join(".claude.json"), config).unwrap();
+            for r in setup_adapter(&ClaudeAdapter, &bins, &home) {
+                assert!(r.ok, "install step failed: {}", r.message);
+            }
+            assert_eq!([ours("Interrupt"), ours("StopFailure"), ours("SessionEnd")], expected, "{config}");
+        }
+        for r in setup_adapter(&ClaudeAdapter, &bins, &home) {
+            assert!(r.ok, "install step failed: {}", r.message);
+        }
+        let v = read();
+        for (event, count) in [("Interrupt", 1), ("StopFailure", 1), ("SessionEnd", 2)] {
+            let list = v["hooks"][event].as_array().unwrap();
+            assert_eq!(list.len(), count, "{event}");
+            let ours = list.last().unwrap();
+            assert!(ours.get("matcher").is_none(), "{event}");
+            assert!(ours["hooks"][0]["command"].as_str().unwrap().ends_with("idle-hook.sh"), "{event}");
+        }
+
+        for r in remove_adapter(&ClaudeAdapter, &home) {
+            assert!(r.ok, "uninstall step failed: {}", r.message);
+        }
+        assert_eq!(read(), serde_json::json!({"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"/bye.sh"}]}]}}));
+        assert!(!home.join(".claude").join("skills").join("glance").exists());
         let _ = std::fs::remove_dir_all(&home);
     }
 
