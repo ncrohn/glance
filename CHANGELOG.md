@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.16.1
+
+Fixes for replies and for knowing when Claude is listening.
+
+- A reply you're typing stays put, cursor and all, when Claude answers or resolves another comment.
+- If Claude resolves the comment you're replying to, your draft is kept. Sending it reopens the comment.
+- If you interrupt Claude, or it stops on an API error, Glance now says it isn't listening when you save or comment. The interrupt part needs Claude Code 2.1.335 or later. If you update Claude Code to get it, run Glance ▸ Set up AI Integration… again.
+
 ## 0.16.0
 
 Your open files can live in a sidebar, grouped by folder.
