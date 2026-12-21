@@ -213,6 +213,24 @@ describe("reply drafts", () => {
     expect(after.selectionStart).toBe(4);
   });
 
+  it("scrolls to Claude's changes only when no reply is being typed", async () => {
+    await openWith(annotation("x"), annotation("y", 2), annotation("z", 3));
+    const scrolled: (string | undefined)[] = [];
+    Element.prototype.scrollIntoView = function (this: HTMLElement) { scrolled.push(this.dataset.annotationId); };
+    await typeReply("x", "half-typed reply");
+    const claudeReplies = async (id: string) => {
+      storeFor("/a.md").list.find((a) => a.id === id)!.replies = [{ author: "claude", text: "done", createdAt: "t2" }];
+      await env.handlers.get("annotations-changed")!("/a.md");
+      await flush();
+    };
+    await claudeReplies("y");
+    expect(scrolled).toEqual([]);
+    expect(document.querySelector(".toast-action")?.textContent).toBe("Show");
+    draftBox("x")!.blur();
+    await claudeReplies("z");
+    expect(scrolled).toEqual(["z"]);
+  });
+
   it("keeps the draft in view when its own comment is resolved", async () => {
     await openWith(annotation("x"));
     await typeReply("x", "wait, not yet");

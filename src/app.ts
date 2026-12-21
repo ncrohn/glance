@@ -194,7 +194,9 @@ async function loadAnnotations(absPath: string): Promise<void> {
   if (doc.id === state.activeId) {
     const rail = document.getElementById("rail");
     if (!rail) return;
-    for (const id of ids) focusRailCard(rail, id);
+    // Don't scroll away from a reply being typed; the toast's Show still goes there.
+    const replying = document.activeElement?.closest("#rail .note-reply-box");
+    if (!replying) for (const id of ids) focusRailCard(rail, id);
     showToast(activityMessage(act), { actionLabel: "Show", onAction: () => focusRailCard(rail, ids[0]) });
   } else {
     state = setDocActivity(state, doc.id, ids);
