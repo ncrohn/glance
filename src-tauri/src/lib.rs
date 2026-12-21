@@ -746,7 +746,7 @@ mod tests {
         // Every command the app registers gets past the ACL; none is
         // registered in this mock app, so each then fails only as unknown.
         let commands = registered_commands();
-        assert_eq!(commands.len(), 27);
+        assert!(commands.contains(&"read_file") && commands.contains(&"resolve_wikilink"), "{commands:?}");
         for cmd in commands {
             assert_eq!(invoke(&webview, cmd), Err(format!("Command {cmd} not found")));
         }

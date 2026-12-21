@@ -478,6 +478,17 @@ fn run_wait() -> i32 {
     }
 }
 
+/// `glance-mcp --idle`: run by the hooks for a turn that ends without a `Stop`
+/// (`Interrupt`, `StopFailure`, `SessionEnd`). Reads the hook JSON on stdin and
+/// clears the session's `busy` mark. Always exits 0.
+fn run_idle() {
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    if let (Some(session), Some(base)) = (event_session(&input), glance_lib::wake::glance_dir()) {
+        let _ = glance_lib::wake::end_turn_in(&base, &session);
+    }
+}
+
 /// The refusal for a `PreToolUse` event whose `tool_input.file_path` is a doc
 /// with unsaved changes in a running Glance, or `None` to let the edit through.
 /// `base` is `~/.glance`. A marker whose pid isn't running is ignored.
@@ -687,7 +698,10 @@ mod tests {
         assert_eq!(read_waiter_in(&base, "s1"), Some(Waiter::Busy));
         assert_eq!(waiter.join().unwrap(), None);
         append_event_in(&base, &doc, EventKind::Save, None).unwrap();
+        // Interrupted: the prompt after it still delivers, and is busy again.
+        glance_lib::wake::end_turn_in(&base, "s1").unwrap();
         assert_eq!(pending_wake_lines(&base, "s1").len(), 1, "the next prompt delivers it");
+        assert_eq!(read_waiter_in(&base, "s1"), Some(Waiter::Busy));
         assert!(pending_wake_lines(&base, "s1").is_empty());
         // A newer waiter replaces an older one.
         let old = {
@@ -2129,6 +2143,10 @@ fn main() {
     }
     if argv.get(1).map(String::as_str) == Some("--guard") {
         std::process::exit(run_guard());
+    }
+    if argv.get(1).map(String::as_str) == Some("--idle") {
+        run_idle();
+        return;
     }
     if argv.get(1).map(String::as_str) == Some("--wait") {
         std::process::exit(run_wait());

@@ -10,7 +10,8 @@
 //! - `events/<session>.cursor`: byte offset of the first event not yet
 //!   delivered to the session.
 //! - `waiters/<session>`: `<token> <pid>` of the waiter the `Stop` hook started
-//!   (`glance-mcp --wait`), or `busy` while a turn runs.
+//!   (`glance-mcp --wait`), `busy` while a turn runs, or `idle` once a turn
+//!   ended without a `Stop` (interrupted, API error, session closed).
 //! - `settings.json`: `{"wakeClaude": bool}`, absent meaning on.
 //!
 //! Every write here is best effort: callers ignore errors, so a failure never
@@ -169,11 +170,25 @@ pub enum Waiter {
     /// A turn is running: the waiter woke it, or the user typed a prompt.
     /// Events now are delivered when the turn ends.
     Busy,
+    /// The turn ended without a `Stop`, so no waiter started. Events reach the
+    /// session on its next prompt.
+    Idle,
     /// A waiter started by the `Stop` hook: `<token> <pid>`.
     Waiting { token: String, pid: u32 },
 }
 
 const BUSY: &str = "busy";
+const IDLE: &str = "idle";
+
+/// A `busy` mark older than this is taken as left behind: Claude Code was
+/// killed, or is too old to run the hooks that clear it.
+const BUSY_LIMIT: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+fn busy_is_stale(base: &Path, session: &str) -> bool {
+    std::fs::metadata(waiter_path(base, session))
+        .and_then(|m| m.modified())
+        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > BUSY_LIMIT))
+}
 
 fn waiter_path(base: &Path, session: &str) -> PathBuf {
     base.join("waiters").join(session)
@@ -184,6 +199,9 @@ pub fn read_waiter_in(base: &Path, session: &str) -> Option<Waiter> {
     let text = text.trim();
     if text == BUSY {
         return Some(Waiter::Busy);
+    }
+    if text == IDLE {
+        return Some(Waiter::Idle);
     }
     let (token, pid) = text.split_once(' ')?;
     let pid = pid.trim().parse::<u32>().ok()?;
@@ -196,9 +214,22 @@ pub fn write_waiter_in(base: &Path, session: &str, waiter: &Waiter) -> Result<()
     }
     let text = match waiter {
         Waiter::Busy => BUSY.to_string(),
+        Waiter::Idle => IDLE.to_string(),
         Waiter::Waiting { token, pid } => format!("{token} {pid}"),
     };
     write_atomic(&waiter_path(base, session), text.as_bytes())
+}
+
+/// A turn ended without a `Stop`: replace the session's `busy` mark with `idle`.
+/// A live waiter, or a session Glance has never seen, is left alone.
+pub fn end_turn_in(base: &Path, session: &str) -> Result<(), String> {
+    if read_waiter_in(base, session) != Some(Waiter::Busy) {
+        return Ok(());
+    }
+    with_session_lock(base, session, || match read_waiter_in(base, session) {
+        Some(Waiter::Busy) => write_waiter_in(base, session, &Waiter::Idle),
+        _ => Ok(()),
+    })
 }
 
 /// Whether `token` is still the session's waiter. A newer waiter, or a prompt
@@ -300,7 +331,8 @@ pub fn owns_any_doc_in(base: &Path, session: &str) -> bool {
 pub enum WakeStatus {
     /// A waiter is running, or a turn is, so the event is delivered.
     Listening,
-    /// The owner's waiter is gone: it timed out, or the app evicted the session.
+    /// The owner's waiter is gone: it timed out, the app evicted the session, or
+    /// the last turn ended without starting one.
     NotListening,
     /// No session owns the doc.
     Unowned,
@@ -314,7 +346,7 @@ pub fn wake_status_in(base: &Path, doc: &str, alive: impl Fn(u32) -> bool) -> Wa
     }
     let Some(session) = owner_in(base, doc) else { return WakeStatus::Unowned };
     match read_waiter_in(base, &session) {
-        Some(Waiter::Busy) => WakeStatus::Listening,
+        Some(Waiter::Busy) if !busy_is_stale(base, &session) => WakeStatus::Listening,
         Some(Waiter::Waiting { pid, .. }) if alive(pid) => WakeStatus::Listening,
         _ => WakeStatus::NotListening,
     }
@@ -582,6 +614,45 @@ mod tests {
         write_waiter_in(&base, "s1", &w).unwrap();
         record_owner_in(&base, &doc, "s1").unwrap();
         assert_eq!(read_waiter_in(&base, "s1"), Some(w));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_turn_that_ends_without_a_stop_is_not_listening() {
+        let base = scratch("end-turn");
+        let doc = base.join("d.md");
+        std::fs::write(&doc, "x").unwrap();
+        let doc = doc.to_string_lossy().into_owned();
+        end_turn_in(&base, "s1").unwrap();
+        assert!(!base.join("waiters").exists(), "a session Glance never saw leaves no files");
+        record_owner_in(&base, &doc, "s1").unwrap();
+        assert_eq!(wake_status_in(&base, &doc, |_| true), WakeStatus::Listening);
+        end_turn_in(&base, "s1").unwrap();
+        assert_eq!(read_waiter_in(&base, "s1"), Some(Waiter::Idle));
+        assert_eq!(wake_status_in(&base, &doc, |_| true), WakeStatus::NotListening);
+        // A waiter that is running keeps running.
+        let w = Waiter::Waiting { token: "t".into(), pid: 1 };
+        write_waiter_in(&base, "s1", &w).unwrap();
+        end_turn_in(&base, "s1").unwrap();
+        assert_eq!(read_waiter_in(&base, "s1"), Some(w));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn an_old_busy_mark_is_not_listening() {
+        let base = scratch("stale-busy");
+        let doc = base.join("d.md");
+        std::fs::write(&doc, "x").unwrap();
+        let doc = doc.to_string_lossy().into_owned();
+        record_owner_in(&base, &doc, "s1").unwrap();
+        let age = |d: std::time::Duration| {
+            let f = std::fs::OpenOptions::new().write(true).open(waiter_path(&base, "s1")).unwrap();
+            f.set_modified(std::time::SystemTime::now() - d).unwrap();
+        };
+        age(BUSY_LIMIT - std::time::Duration::from_secs(60));
+        assert_eq!(wake_status_in(&base, &doc, |_| true), WakeStatus::Listening);
+        age(BUSY_LIMIT + std::time::Duration::from_secs(60));
+        assert_eq!(wake_status_in(&base, &doc, |_| true), WakeStatus::NotListening);
         let _ = std::fs::remove_dir_all(&base);
     }
 

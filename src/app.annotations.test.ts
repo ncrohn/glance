@@ -184,6 +184,58 @@ describe("Claude isn't listening", () => {
   });
 });
 
+describe("reply drafts", () => {
+  const draftBox = (id: string) => cardFor(id)?.querySelector<HTMLTextAreaElement>(".note-reply-box textarea");
+
+  async function typeReply(id: string, text: string) {
+    await clickAction(id, "Reply");
+    const box = draftBox(id)!;
+    box.value = text;
+    box.dispatchEvent(new Event("input"));
+    box.setSelectionRange(4, 4);
+  }
+
+  const resolveInStore = async (id: string) => {
+    storeFor("/a.md").list.find((a) => a.id === id)!.status = "resolved";
+    await env.handlers.get("annotations-changed")!("/a.md");
+    await flush();
+  };
+
+  it("keeps the text, focus and caret when Claude resolves another comment", async () => {
+    await openWith(annotation("x"), annotation("y", 2));
+    await typeReply("x", "half-typed reply");
+    const before = draftBox("x");
+    await resolveInStore("y");
+    const after = draftBox("x")!;
+    expect(after).not.toBe(before);
+    expect(after.value).toBe("half-typed reply");
+    expect(document.activeElement).toBe(after);
+    expect(after.selectionStart).toBe(4);
+  });
+
+  it("keeps the draft in view when its own comment is resolved", async () => {
+    await openWith(annotation("x"));
+    await typeReply("x", "wait, not yet");
+    await resolveInStore("x");
+    expect(cardFor("x").classList.contains("resolved")).toBe(true);
+    expect(draftBox("x")!.value).toBe("wait, not yet");
+  });
+
+  it("drops the draft once it is sent or cancelled", async () => {
+    await openWith(annotation("x"), annotation("y", 2));
+    await typeReply("x", "sent");
+    cardFor("x").querySelector<HTMLElement>(".note-reply-send")!.click();
+    await flush();
+    expect(draftBox("x")).toBeNull();
+    await typeReply("x", "cancelled");
+    draftBox("x")!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await resolveInStore("y");
+    expect(draftBox("x")).toBeNull();
+    await clickAction("x", "Reply");
+    expect(draftBox("x")!.value).toBe("");
+  });
+});
+
 describe("annotation ids in selectors", () => {
   const id = 'q"1';
 

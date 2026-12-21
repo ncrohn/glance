@@ -187,7 +187,11 @@ export interface RailOpts {
   onToggleResolved: () => void;
 }
 
-/** Render the annotations rail into `host`. Pure DOM construction. */
+// Annotation id → the text in its open reply box. Every render rebuilds the
+// rail, so an open box is put back from here until it is sent or cancelled.
+const replyDrafts = new Map<string, string>();
+
+/** Render the annotations rail into `host`. */
 export function renderRail(
   host: HTMLElement,
   list: Annotation[],
@@ -196,6 +200,15 @@ export function renderRail(
   handlers: RailHandlers,
   opts: RailOpts,
 ): void {
+  const typing = host.contains(document.activeElement)
+    ? document.activeElement?.closest<HTMLTextAreaElement>(".note-reply-box textarea") ?? null
+    : null;
+  const typingIn = typing && {
+    id: typing.closest<HTMLElement>(".note-card")?.dataset.annotationId,
+    start: typing.selectionStart,
+    end: typing.selectionEnd,
+    scrollTop: host.scrollTop,
+  };
   host.innerHTML = "";
   const g = groupAnnotations(list, resolutions);
   const total = list.length;
@@ -260,30 +273,31 @@ export function renderRail(
         row.appendChild(el("span", "note-reply-text", r.text));
         replies.appendChild(row);
       }
-      const openReplyBox = () => {
-        if (replies.querySelector(".note-reply-box")) {
-          replies.querySelector<HTMLTextAreaElement>(".note-reply-box textarea")?.focus();
-          return;
-        }
+      const openReplyBox = (): HTMLTextAreaElement => {
+        const open = replies.querySelector<HTMLTextAreaElement>(".note-reply-box textarea");
+        if (open) return open;
         const box = el("div", "note-reply-box");
         const input = el("textarea");
         input.rows = 1;
         input.placeholder = "Reply…";
-        const close = () => box.remove();
+        input.value = replyDrafts.get(a.id) ?? "";
+        replyDrafts.set(a.id, input.value);
+        const close = () => { replyDrafts.delete(a.id); box.remove(); };
         const send = () => {
           const text = input.value.trim();
           if (!text) return;
+          close(); // first: onReply re-renders, which would reopen the box
           handlers.onReply(a, text);
-          close();
         };
         input.onkeydown = (ev) => {
           if (ev.key === "Escape") { ev.preventDefault(); close(); }
           else if (ev.key === "Enter" && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); send(); }
         };
-        input.oninput = () => {
+        const grow = () => {
           input.style.height = "auto";
           input.style.height = `${input.scrollHeight}px`;
         };
+        input.oninput = () => { replyDrafts.set(a.id, input.value); grow(); };
         const foot = el("div", "note-reply-foot");
         foot.appendChild(el("span", "note-reply-keys", "⌘↩ send · esc cancel"));
         const sendBtn = el("button", "note-reply-send", "Send");
@@ -293,7 +307,8 @@ export function renderRail(
         box.onclick = (ev) => ev.stopPropagation();
         box.append(input, foot);
         replies.appendChild(box);
-        input.focus();
+        if (input.value) grow();
+        return input;
       };
       if (m.done) {
         action("↺", "Reopen", () => handlers.onReopen(a));
@@ -301,7 +316,7 @@ export function renderRail(
         if (reanchorable) action("⌖", "Re-anchor to selection", () => handlers.onReanchor(a));
         action("✓", "Resolve", () => handlers.onResolve(a));
         action("✎", "Edit", () => handlers.onEdit(a));
-        action("↩", "Reply", openReplyBox);
+        action("↩", "Reply", () => openReplyBox().focus());
         action("×", "Delete", () => handlers.onRemove(a));
       }
       head.appendChild(actions);
@@ -309,10 +324,18 @@ export function renderRail(
 
       const noteEl = el("div", "note-text", m.note);
       card.appendChild(noteEl);
-      if (m.replies.length || !m.done) card.appendChild(replies);
+      const drafting = replyDrafts.has(a.id);
+      if (m.replies.length || !m.done || drafting) card.appendChild(replies);
       if (m.quote) card.appendChild(el("div", "note-quote", m.quote));
       card.onclick = () => handlers.onScrollTo(a);
       host.appendChild(card);
+      if (drafting) {
+        const input = openReplyBox();
+        if (typingIn?.id === a.id) {
+          input.focus({ preventScroll: true });
+          input.setSelectionRange(typingIn.start, typingIn.end);
+        }
+      }
 
       // Clamp is CSS; only offer "more" when it actually cut something off.
       if (noteEl.scrollHeight > noteEl.clientHeight + 1) {
@@ -331,8 +354,10 @@ export function renderRail(
   section("Orphaned", g.orphaned, "orphaned");
 
   if (g.resolved.length) {
+    // A comment resolved while its reply was being typed stays in view.
+    const resolvedOpen = opts.resolvedOpen || g.resolved.some((a) => replyDrafts.get(a.id));
     const row = el("div", "rail-head rail-toggle");
-    row.appendChild(el("span", "rail-glyph", opts.resolvedOpen ? "▾" : "▸"));
+    row.appendChild(el("span", "rail-glyph", resolvedOpen ? "▾" : "▸"));
     row.appendChild(el("span", undefined, `Resolved (${g.resolved.length})`));
     row.appendChild(el("span", "note-spacer"));
     const clear = el("button", "rail-clear", "Clear");
@@ -343,8 +368,9 @@ export function renderRail(
     row.appendChild(clear);
     row.onclick = () => opts.onToggleResolved();
     host.appendChild(row);
-    if (opts.resolvedOpen) section(null, g.resolved, "resolved");
+    if (resolvedOpen) section(null, g.resolved, "resolved");
   }
+  if (typingIn) host.scrollTop = typingIn.scrollTop;
 }
 
 /** Highlight the exact quoted text of each open annotation (a tinted <mark>),
