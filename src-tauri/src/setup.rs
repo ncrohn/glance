@@ -1232,15 +1232,37 @@ const CLAUDE_SETTINGS_FILE: &str = "~/.claude/settings.json";
 /// 1,800 s idle disconnect, and 30 s over the waiter's own 1,740 s limit.
 const WAIT_HOOK_TIMEOUT: &str = "1770";
 
-/// The events that end a turn without a `Stop`.
-const IDLE_EVENTS: [&str; 3] = ["Interrupt", "StopFailure", "SessionEnd"];
+/// The events that end a turn without a `Stop`, each with the Claude Code version
+/// that added it. Before 2.1.101 Claude Code ignored all of settings.json over one
+/// event name it didn't know, so an event is only registered when the installed
+/// version is known to have it.
+const IDLE_EVENTS: [(&str, [u32; 3]); 3] =
+    [("Interrupt", [2, 1, 335]), ("StopFailure", [2, 1, 78]), ("SessionEnd", [1, 0, 85])];
+
+/// The Claude Code version last used here, from `~/.claude.json`: it records the
+/// release whose notes it showed, or the one that ran onboarding. `None` when it
+/// says neither.
+fn claude_version(home: &Path) -> Option<[u32; 3]> {
+    let text = std::fs::read_to_string(home.join(".claude.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    ["lastReleaseNotesSeen", "lastOnboardingVersion"].iter().find_map(|key| {
+        let mut parts = v.get(key)?.as_str()?.split('.').map(|p| p.parse::<u32>().ok());
+        Some([parts.next()??, parts.next()??, parts.next()??])
+    })
+}
 
 /// Add the Claude-only hooks to Claude's hooks install `plan`: the unsaved-edit
 /// guard (`guard-hook.sh`, a `PreToolUse` entry for `Write|Edit`), the wake
 /// waiter (`wait-hook.sh`, a `Stop` entry with `asyncRewake`) and the turn-end
-/// hook (`idle-hook.sh`, under each of [`IDLE_EVENTS`]), all scripts in the
+/// hook (`idle-hook.sh`, under each of [`IDLE_EVENTS`] that `version` has), all scripts in the
 /// skill manifest. Codex keeps the shared plan as is.
-fn with_claude_guard(plan: Plan, skill_dir: &Path, settings_path: &Path, bins: &Binaries) -> Result<Plan, String> {
+fn with_claude_guard(
+    plan: Plan,
+    skill_dir: &Path,
+    settings_path: &Path,
+    bins: &Binaries,
+    version: Option<[u32; 3]>,
+) -> Result<Plan, String> {
     let Plan::Write(mut writes) = plan else { return Ok(plan) };
     let guard_path = skill_dir.join("guard-hook.sh");
     let guard_cmds = hook_commands(&guard_path);
@@ -1269,7 +1291,7 @@ fn with_claude_guard(plan: Plan, skill_dir: &Path, settings_path: &Path, bins: &
     )?;
     let idle_path = skill_dir.join("idle-hook.sh");
     let idle_cmds = hook_commands(&idle_path);
-    for event in IDLE_EVENTS {
+    for (event, _) in IDLE_EVENTS.iter().filter(|(_, since)| version.is_some_and(|v| v >= *since)) {
         settings.contents = merge_settings_hook_in(
             &settings.contents,
             CLAUDE_SETTINGS_FILE,
@@ -1343,7 +1365,7 @@ impl ClientAdapter for ClaudeAdapter {
         let skill_dir = home.join(".claude").join("skills").join("glance");
         let settings_path = home.join(".claude").join("settings.json");
         let plan = hooks_install_plan(&skill_dir, settings_path.clone(), CLAUDE_SETTINGS_FILE, "Write", bins)?;
-        with_claude_guard(plan, &skill_dir, &settings_path, bins)
+        with_claude_guard(plan, &skill_dir, &settings_path, bins, claude_version(home))
     }
 
     fn mcp_uninstall(&self, home: &Path) -> Result<Plan, String> {
@@ -1380,7 +1402,7 @@ impl ClientAdapter for ClaudeAdapter {
         let after_wait = remove_settings_hook_for(&base, "Stop", &as_strs(&wait_cmds), CLAUDE_SETTINGS_FILE)?;
         let mut next = after_wait.or(after_guard).or(shared);
         let idle_cmds = hook_commands(&skill_dir.join("idle-hook.sh"));
-        for event in IDLE_EVENTS {
+        for (event, _) in IDLE_EVENTS {
             let after = remove_settings_hook_for(next.as_ref().unwrap_or(&base), event, &as_strs(&idle_cmds), CLAUDE_SETTINGS_FILE)?;
             next = after.or(next);
         }
@@ -2164,12 +2186,24 @@ mod tests {
         let settings_path = home.join(".claude").join("settings.json");
         std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
         std::fs::write(&settings_path, r#"{"hooks":{"SessionEnd":[{"hooks":[{"type":"command","command":"/bye.sh"}]}]}}"#).unwrap();
-        for _ in 0..2 {
+        let read = || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap() };
+        let ours = |event: &str| read()["hooks"][event].to_string().contains("idle-hook.sh");
+        // Only events the installed Claude Code knows; none when its version is unknown.
+        for (config, expected) in [
+            ("{}", [false, false, false]),
+            (r#"{"lastReleaseNotesSeen":"2.1.77"}"#, [false, false, true]),
+            (r#"{"lastReleaseNotesSeen":"2.1.334"}"#, [false, true, true]),
+            (r#"{"lastOnboardingVersion":"2.1.335"}"#, [true, true, true]),
+        ] {
+            std::fs::write(home.join(".claude.json"), config).unwrap();
             for r in setup_adapter(&ClaudeAdapter, &bins, &home) {
                 assert!(r.ok, "install step failed: {}", r.message);
             }
+            assert_eq!([ours("Interrupt"), ours("StopFailure"), ours("SessionEnd")], expected, "{config}");
         }
-        let read = || -> serde_json::Value { serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap() };
+        for r in setup_adapter(&ClaudeAdapter, &bins, &home) {
+            assert!(r.ok, "install step failed: {}", r.message);
+        }
         let v = read();
         for (event, count) in [("Interrupt", 1), ("StopFailure", 1), ("SessionEnd", 2)] {
             let list = v["hooks"][event].as_array().unwrap();

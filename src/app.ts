@@ -413,6 +413,7 @@ function renderRailFor(): void {
       render();
     },
     onToggleResolved: () => { resolvedOpen = !resolvedOpen; render(); },
+    onRevealResolved: () => { resolvedOpen = true; },
   });
 }
 

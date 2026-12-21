@@ -221,14 +221,19 @@ pub fn write_waiter_in(base: &Path, session: &str, waiter: &Waiter) -> Result<()
 }
 
 /// A turn ended without a `Stop`: replace the session's `busy` mark with `idle`.
-/// A live waiter, or a session Glance has never seen, is left alone.
-pub fn end_turn_in(base: &Path, session: &str) -> Result<(), String> {
+/// A live waiter, or a session Glance has never seen, is left alone. So is a mark
+/// written after `ended`: the user can send the next prompt while the hook runs.
+pub fn end_turn_in(base: &Path, session: &str, ended: std::time::SystemTime) -> Result<(), String> {
     if read_waiter_in(base, session) != Some(Waiter::Busy) {
         return Ok(());
     }
-    with_session_lock(base, session, || match read_waiter_in(base, session) {
-        Some(Waiter::Busy) => write_waiter_in(base, session, &Waiter::Idle),
-        _ => Ok(()),
+    with_session_lock(base, session, || {
+        let marked = std::fs::metadata(waiter_path(base, session)).and_then(|m| m.modified());
+        let newer = marked.is_ok_and(|t| t > ended);
+        match read_waiter_in(base, session) {
+            Some(Waiter::Busy) if !newer => write_waiter_in(base, session, &Waiter::Idle),
+            _ => Ok(()),
+        }
     })
 }
 
@@ -623,17 +628,21 @@ mod tests {
         let doc = base.join("d.md");
         std::fs::write(&doc, "x").unwrap();
         let doc = doc.to_string_lossy().into_owned();
-        end_turn_in(&base, "s1").unwrap();
+        let now = std::time::SystemTime::now;
+        let before = now() - std::time::Duration::from_secs(1);
+        end_turn_in(&base, "s1", now()).unwrap();
         assert!(!base.join("waiters").exists(), "a session Glance never saw leaves no files");
         record_owner_in(&base, &doc, "s1").unwrap();
         assert_eq!(wake_status_in(&base, &doc, |_| true), WakeStatus::Listening);
-        end_turn_in(&base, "s1").unwrap();
+        end_turn_in(&base, "s1", before).unwrap();
+        assert_eq!(read_waiter_in(&base, "s1"), Some(Waiter::Busy), "the next turn already started");
+        end_turn_in(&base, "s1", now()).unwrap();
         assert_eq!(read_waiter_in(&base, "s1"), Some(Waiter::Idle));
         assert_eq!(wake_status_in(&base, &doc, |_| true), WakeStatus::NotListening);
         // A waiter that is running keeps running.
         let w = Waiter::Waiting { token: "t".into(), pid: 1 };
         write_waiter_in(&base, "s1", &w).unwrap();
-        end_turn_in(&base, "s1").unwrap();
+        end_turn_in(&base, "s1", now()).unwrap();
         assert_eq!(read_waiter_in(&base, "s1"), Some(w));
         let _ = std::fs::remove_dir_all(&base);
     }

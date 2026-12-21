@@ -482,10 +482,11 @@ fn run_wait() -> i32 {
 /// (`Interrupt`, `StopFailure`, `SessionEnd`). Reads the hook JSON on stdin and
 /// clears the session's `busy` mark. Always exits 0.
 fn run_idle() {
+    let ended = std::time::SystemTime::now();
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
     if let (Some(session), Some(base)) = (event_session(&input), glance_lib::wake::glance_dir()) {
-        let _ = glance_lib::wake::end_turn_in(&base, &session);
+        let _ = glance_lib::wake::end_turn_in(&base, &session, ended);
     }
 }
 
@@ -699,7 +700,7 @@ mod tests {
         assert_eq!(waiter.join().unwrap(), None);
         append_event_in(&base, &doc, EventKind::Save, None).unwrap();
         // Interrupted: the prompt after it still delivers, and is busy again.
-        glance_lib::wake::end_turn_in(&base, "s1").unwrap();
+        glance_lib::wake::end_turn_in(&base, "s1", std::time::SystemTime::now()).unwrap();
         assert_eq!(pending_wake_lines(&base, "s1").len(), 1, "the next prompt delivers it");
         assert_eq!(read_waiter_in(&base, "s1"), Some(Waiter::Busy));
         assert!(pending_wake_lines(&base, "s1").is_empty());

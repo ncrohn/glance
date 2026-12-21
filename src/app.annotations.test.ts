@@ -219,6 +219,36 @@ describe("reply drafts", () => {
     await resolveInStore("x");
     expect(cardFor("x").classList.contains("resolved")).toBe(true);
     expect(draftBox("x")!.value).toBe("wait, not yet");
+    // The section still collapses, and keeps the draft for when it reopens.
+    const toggle = () => document.querySelector<HTMLElement>("#rail .rail-toggle")!.click();
+    toggle();
+    expect(cardFor("x")).toBeUndefined();
+    toggle();
+    expect(draftBox("x")!.value).toBe("wait, not yet");
+    cardFor("x").querySelector<HTMLElement>(".note-reply-send")!.click();
+    expect(cardFor("x").classList.contains("resolved")).toBe(false);
+  });
+
+  it("keeps an empty reply box when its comment is resolved before the first keystroke", async () => {
+    await openWith(annotation("x"));
+    await clickAction("x", "Reply");
+    await resolveInStore("x");
+    expect(document.activeElement).toBe(draftBox("x"));
+  });
+
+  it("doesn't carry the rail's scroll position to another doc", async () => {
+    await openWith(annotation("x"));
+    await typeReply("x", "half-typed");
+    const rail = document.getElementById("rail")!;
+    rail.scrollTop = 400;
+    env.fs.set("/b.md", "hello\n");
+    storeFor("/b.md").list = [annotation("z")];
+    const scrolls: number[] = [];
+    Object.defineProperty(rail, "scrollTop", { configurable: true, get: () => 400, set: (v) => scrolls.push(v) });
+    await env.handlers.get("open-file")!("/b.md");
+    await flush();
+    expect(cardFor("z")).toBeDefined();
+    expect(scrolls).toEqual([]);
   });
 
   it("drops the draft once it is sent or cancelled", async () => {

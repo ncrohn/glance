@@ -185,6 +185,8 @@ export interface RailOpts {
   resolvedOpen: boolean;
   onTogglePref: () => void;
   onToggleResolved: () => void;
+  /** The rail opened the Resolved section itself, to keep a reply being typed in view. */
+  onRevealResolved: () => void;
 }
 
 // Annotation id → the text in its open reply box. Every render rebuilds the
@@ -209,6 +211,12 @@ export function renderRail(
     end: typing.selectionEnd,
     scrollTop: host.scrollTop,
   };
+  const replyingTo = new Set(
+    Array.from(host.querySelectorAll<HTMLElement>(".note-card:not(.resolved)"))
+      .filter((c) => c.querySelector(".note-reply-box"))
+      .map((c) => c.dataset.annotationId),
+  );
+  let typingCardShown = false;
   host.innerHTML = "";
   const g = groupAnnotations(list, resolutions);
   const total = list.length;
@@ -332,6 +340,7 @@ export function renderRail(
       if (drafting) {
         const input = openReplyBox();
         if (typingIn?.id === a.id) {
+          typingCardShown = true;
           input.focus({ preventScroll: true });
           input.setSelectionRange(typingIn.start, typingIn.end);
         }
@@ -355,7 +364,9 @@ export function renderRail(
 
   if (g.resolved.length) {
     // A comment resolved while its reply was being typed stays in view.
-    const resolvedOpen = opts.resolvedOpen || g.resolved.some((a) => replyDrafts.get(a.id));
+    const reveal = !opts.resolvedOpen && g.resolved.some((a) => replyingTo.has(a.id));
+    if (reveal) opts.onRevealResolved();
+    const resolvedOpen = opts.resolvedOpen || reveal;
     const row = el("div", "rail-head rail-toggle");
     row.appendChild(el("span", "rail-glyph", resolvedOpen ? "▾" : "▸"));
     row.appendChild(el("span", undefined, `Resolved (${g.resolved.length})`));
@@ -370,7 +381,7 @@ export function renderRail(
     host.appendChild(row);
     if (resolvedOpen) section(null, g.resolved, "resolved");
   }
-  if (typingIn) host.scrollTop = typingIn.scrollTop;
+  if (typingIn && typingCardShown) host.scrollTop = typingIn.scrollTop;
 }
 
 /** Highlight the exact quoted text of each open annotation (a tinted <mark>),
