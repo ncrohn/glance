@@ -31,6 +31,10 @@ struct AnnotationView {
     #[serde(rename = "resolvedAt", skip_serializing_if = "Option::is_none")]
     resolved_at: Option<String>,
     replies: Vec<Reply>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    options: Vec<String>,
 }
 
 fn view_of(a: &Annotation, text: &str) -> AnnotationView {
@@ -48,6 +52,8 @@ fn view_of(a: &Annotation, text: &str) -> AnnotationView {
         resolved_by: a.resolved_by.clone(),
         resolved_at: a.resolved_at.clone(),
         replies: a.replies.clone(),
+        kind: a.kind.clone(),
+        options: a.options.clone(),
     }
 }
 
@@ -175,7 +181,43 @@ fn claude_annotation(path: &str, quote: &str, note: &str, prefix: &str, suffix: 
         resolved_by: None,
         resolved_at: None,
         replies: Vec::new(),
+        kind: None,
+        options: Vec::new(),
         extra: Default::default(),
+    }
+}
+
+const MAX_OPTIONS: usize = 4;
+
+/// `add_annotation`'s optional `kind` and `options`. A decision needs two to
+/// four different options, since the user answers by picking one; nothing else
+/// takes any.
+fn card_args(args: &Value) -> Result<(Option<String>, Vec<String>), String> {
+    let kind = str_arg(args, "kind")?;
+    if kind.is_some_and(|k| k != "decision" && k != "risk") {
+        return Err("'kind' must be \"decision\" or \"risk\"".to_string());
+    }
+    let mut options: Vec<String> = Vec::new();
+    match args.get("options") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let text = item.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("'options' must be a list of short strings")?;
+                if options.iter().any(|o| o == text) {
+                    return Err(format!("option \"{text}\" is listed twice"));
+                }
+                options.push(text.to_string());
+            }
+        }
+        Some(_) => return Err("'options' must be a list of short strings".to_string()),
+    }
+    match kind {
+        Some("decision") if !(2..=MAX_OPTIONS).contains(&options.len()) => {
+            Err(format!("a decision needs 2 to {MAX_OPTIONS} options, your recommendation first"))
+        }
+        Some("decision") => Ok((kind.map(str::to_string), options)),
+        _ if !options.is_empty() => Err("'options' only go with kind \"decision\"".to_string()),
+        _ => Ok((kind.map(str::to_string), options)),
     }
 }
 
@@ -521,6 +563,11 @@ fn run_guard() -> i32 {
     }
 }
 
+/// Whether a comment goes to Claude with the user's answer.
+fn sends(a: &Annotation) -> bool {
+    a.status == "open" && a.last_author() == "user"
+}
+
 /// The user's half of a plan review: the comments still waiting on Claude, as
 /// text for Claude. A comment counts while it is open and the user spoke last;
 /// one Claude has answered is the user's to reply to. `None` when there are none.
@@ -528,7 +575,7 @@ fn plan_comments(store: &AnnotationStore, text: &str) -> Option<(usize, String)>
     let mut open: Vec<&Annotation> = store
         .annotations
         .iter()
-        .filter(|a| a.status == "open" && a.replies.last().map_or(&a.author, |r| &r.author) == "user")
+        .filter(|a| sends(a))
         .collect();
     if open.is_empty() {
         return None;
@@ -546,7 +593,8 @@ fn plan_comments(store: &AnnotationStore, text: &str) -> Option<(usize, String)>
                 quote = format!("{}…", quote.chars().take(PLAN_QUOTE_MAX).collect::<String>());
             }
             let who = if a.author == "claude" { " (yours)" } else { "" };
-            let mut out = format!("Comment {}{who} [id {}] ({at}, on \"{quote}\"): {}", a.number, a.id, a.note);
+            let what = if a.kind.as_deref() == Some("decision") { "Decision" } else { "Comment" };
+            let mut out = format!("{what} {}{who} [id {}] ({at}, on \"{quote}\"): {}", a.number, a.id, a.note);
             for r in &a.replies {
                 let who = if r.author == "claude" { "You" } else { "User" };
                 out.push_str(&format!("\n  {who}: {}", r.text));
@@ -580,12 +628,28 @@ fn plan_output(
             // Claude Code skips its own prompt only when the input comes back.
             // It reads the plan from the file again, so edits are picked up.
             out["updatedInput"] = tool_input.clone();
+            let mut context = Vec::new();
             if let Some((n, lines)) = comments {
-                out["additionalContext"] = format!(
-                    "The user approved the plan in Glance and left {} on it. Follow them as you carry out the plan, and call resolve_annotation(path: \"{path}\", id, note) on each once it is done.\n{lines}",
-                    count(n)
-                )
-                .into();
+                let mut how = "Follow them as you carry out the plan.".to_string();
+                if store.annotations.iter().any(|a| sends(a) && a.kind.as_deref() != Some("decision")) {
+                    how.push_str(&format!(" Call resolve_annotation(path: \"{path}\", id, note) on each comment once it is done."));
+                }
+                if store.annotations.iter().any(|a| sends(a) && a.kind.as_deref() == Some("decision")) {
+                    how.push_str(" Where the user answered a decision, their answer replaces what the plan says. Its card is already closed.");
+                }
+                context.push(format!("The user approved the plan in Glance and left {} on it. {how}\n{lines}", count(n)));
+            }
+            let mut undecided: Vec<&Annotation> = store.annotations.iter().filter(|a| a.is_undecided()).collect();
+            undecided.sort_by_key(|a| a.number);
+            if !undecided.is_empty() {
+                let lines: Vec<String> = undecided
+                    .iter()
+                    .map(|a| format!("Decision {} (yours) [id {}]: {} Go with: {}", a.number, a.id, a.note, a.options.first().map_or("your recommendation", |o| o)))
+                    .collect();
+                context.push(format!("The user approved the plan in Glance without answering these, so go with your recommendation:\n{}", lines.join("\n")));
+            }
+            if !context.is_empty() {
+                out["additionalContext"] = context.join("\n\n").into();
             }
         }
         Decision::SendBack => {
@@ -598,7 +662,13 @@ fn plan_output(
                 reason.push_str(&format!("\nThey also edited the plan file, so read {path} again before you change it, and keep their edits."));
             }
             reason.push_str("\nRevise the plan file, then submit the plan again.");
-            if comments.is_some() {
+            if store.annotations.iter().any(|a| sends(a) && glance_lib::plan_cards::is_from_plan(a)) {
+                reason.push_str(&format!(
+                    " Work each answered decision into the plan and take it out of \"{}\"; its card clears when you submit.",
+                    glance_lib::plan_cards::DECISIONS_HEADING
+                ));
+            }
+            if store.annotations.iter().any(|a| sends(a) && !glance_lib::plan_cards::is_from_plan(a)) {
                 reason.push_str(&format!(
                     " Before you do, call resolve_annotation(path: \"{path}\", id, note) for each comment you addressed. If one asks a question, answer it with reply_annotation instead and leave it open."
                 ));
@@ -636,6 +706,37 @@ fn show_plan(doc: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Pin the plan's decisions and risks before Glance opens it. A failure only
+/// costs the cards: the plan still says the same things.
+fn pin_plan_cards(doc: &str) {
+    let Ok(text) = std::fs::read_to_string(doc) else { return };
+    let cards = glance_lib::plan_cards::parse(&text);
+    let key = glance_lib::annotations::doc_key(doc);
+    let has_cards = read_store_with_key(doc, &key).is_ok_and(|s| s.annotations.iter().any(glance_lib::plan_cards::is_from_plan));
+    if !cards.is_empty() || has_cards {
+        let now = now_iso8601();
+        let _ = mutate_store_with_key(doc, &key, |s| glance_lib::plan_cards::sync(s, &cards, &now));
+    }
+}
+
+/// The plan's comments as the user left them. An approval closes the decisions
+/// under the same lock, so an answer is either in what Claude gets or refused.
+fn answers(doc: &str, approved: bool) -> AnnotationStore {
+    let key = glance_lib::annotations::doc_key(doc);
+    if approved {
+        let now = now_iso8601();
+        let taken = mutate_store_with_key(doc, &key, |s| {
+            let before = s.clone();
+            glance_lib::plan_cards::close_decisions(s, &now);
+            before
+        });
+        if let Ok(store) = taken {
+            return store;
+        }
+    }
+    read_store_with_key(doc, &key).unwrap_or_default()
+}
+
 /// `glance-mcp --plan`: run by the `PreToolUse` hook for `ExitPlanMode`. Holds
 /// the plan while the user reviews it in Glance and prints their answer. Prints
 /// nothing, leaving Claude Code's own prompt, in every other case.
@@ -649,9 +750,9 @@ fn run_plan() {
     // SAFETY: getppid has no preconditions.
     let parent = unsafe { libc::getppid() };
     let parented = move || unsafe { libc::getppid() } == parent;
-    let decision = glance_lib::plan::hold(&base, doc, &new_token(), || show_plan(doc), &pid_alive, &parented, &PLAN_LIMITS);
+    let decision = glance_lib::plan::hold(&base, doc, &new_token(), || { pin_plan_cards(doc); show_plan(doc) }, &pid_alive, &parented, &PLAN_LIMITS);
     let Ok(text) = std::fs::read_to_string(doc) else { return };
-    let store = read_store_with_key(doc, &glance_lib::annotations::doc_key(doc)).unwrap_or_default();
+    let store = answers(doc, decision == glance_lib::plan::Decision::Approve);
     if let Some(out) = plan_output(decision, tool_input, doc, &text, &store) {
         println!("{out}");
     }
@@ -699,6 +800,67 @@ mod tests {
         assert!(out["hookSpecificOutput"].get("additionalContext").is_none());
 
         assert_eq!(plan_output(Decision::Release, &input, "/p.md", text, &store), None);
+
+        let decision = |id: &str, n: u32, replies: Vec<Reply>| Annotation {
+            author: "claude".into(),
+            note: "Which store?".into(),
+            kind: Some("decision".into()),
+            options: vec!["Redis".into(), "Postgres".into()],
+            replies,
+            ..numbered(id, "Use Redis.", "open", n)
+        };
+        let risk = Annotation { kind: Some("risk".into()), author: "claude".into(), ..numbered("r", "Ship it.", "open", 3) };
+        let store = AnnotationStore {
+            annotations: vec![decision("p", 1, vec![reply("user", "Postgres")]), decision("q", 2, vec![]), risk],
+            ..Default::default()
+        };
+        let back = plan_output(Decision::SendBack, &input, "/p.md", text, &store).unwrap();
+        let reason = back["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+        assert!(reason.contains("resolve_annotation") && !reason.contains("Decisions for you"), "{reason}");
+        let mut from_plan = decision("p", 1, vec![reply("user", "Postgres")]);
+        from_plan.extra.insert("source".into(), "plan".into());
+        let only_plan = AnnotationStore { annotations: vec![from_plan], ..Default::default() };
+        let back = plan_output(Decision::SendBack, &input, "/p.md", text, &only_plan).unwrap();
+        let reason = back["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+        assert!(!reason.contains("resolve_annotation") && reason.contains("take it out of \"Decisions for you\""), "{reason}");
+
+        let out = plan_output(Decision::Approve, &input, "/p.md", text, &store).unwrap();
+        let context = out["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
+        assert!(context.contains("left 1 comment on it"), "{context}");
+        assert!(context.contains("Decision 1 (yours) [id p] (line 3, on \"Use Redis.\"): Which store?\n  User: Postgres"), "{context}");
+        assert!(context.contains("without answering these, so go with your recommendation:\nDecision 2 (yours) [id q]: Which store? Go with: Redis"), "{context}");
+        assert!(!context.contains("[id r]"), "{context}");
+        assert!(!context.contains("resolve_annotation") && context.contains("already closed"), "{context}");
+    }
+
+    #[test]
+    fn card_args_accept_a_decision_with_options_and_reject_the_rest() {
+        let ok = card_args(&json!({ "kind": "decision", "options": ["Redis", " Postgres "] })).unwrap();
+        assert_eq!(ok, (Some("decision".to_string()), vec!["Redis".to_string(), "Postgres".to_string()]));
+        assert_eq!(card_args(&json!({})).unwrap(), (None, vec![]));
+        assert_eq!(card_args(&json!({ "kind": "risk" })).unwrap(), (Some("risk".to_string()), vec![]));
+        for bad in [
+            json!({ "kind": "question" }),
+            json!({ "kind": "decision" }),
+            json!({ "kind": "decision", "options": ["only"] }),
+            json!({ "kind": "decision", "options": ["a", "b", "c", "d", "e"] }),
+            json!({ "kind": "decision", "options": ["a", "a"] }),
+            json!({ "kind": "decision", "options": ["a", " "] }),
+            json!({ "kind": "decision", "options": "a" }),
+            json!({ "kind": "risk", "options": ["a", "b"] }),
+            json!({ "options": ["a", "b"] }),
+        ] {
+            assert!(card_args(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn plan_card_instructions_follow_the_plan_review_switch() {
+        assert!(initialize_result(true)["instructions"].as_str().unwrap().contains("ExitPlanMode"));
+        for h in [glance_lib::plan_cards::DECISIONS_HEADING, glance_lib::plan_cards::RISKS_HEADING] {
+            assert!(PLAN_CARD_INSTRUCTIONS.contains(&format!("`## {h}`")));
+        }
+        assert!(initialize_result(false).get("instructions").is_none());
     }
 
     fn ann(id: &str, quote: &str, status: &str) -> Annotation {
@@ -716,6 +878,8 @@ mod tests {
             resolved_by: None,
             resolved_at: None,
             replies: Vec::new(),
+            kind: None,
+            options: Vec::new(),
             extra: Default::default(),
         }
     }
@@ -1703,6 +1867,8 @@ mod tests {
             resolved_by: None,
             resolved_at: None,
             replies: Vec::new(),
+            kind: None,
+            options: Vec::new(),
             extra: Default::default(),
         };
         let store = store_of(vec![a]);
@@ -1853,13 +2019,15 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "add_annotation",
-            "description": "Leave a pointer of your own on the file: a short note attached to a verbatim quote, shown in Glance as a Claude card. Use it for a 'look here' the user should see in the document; do not restate what you already said in chat.",
+            "description": "Leave a pointer of your own on the file: a short note attached to a verbatim quote, shown in Glance as a Claude card. Use it for a 'look here' the user should see in the document; do not restate what you already said in chat. With kind \"decision\" and options, it becomes a question the user answers with one click; with kind \"risk\", a warning pinned above the comments.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": PATH_DESC },
                     "quote": { "type": "string", "description": "Text copied verbatim from the file. The call fails if it is not found." },
-                    "note": { "type": "string", "description": "One line saying what to look at and why." },
+                    "note": { "type": "string", "description": "One line saying what to look at and why. For a decision, the question; for a risk, what could go wrong." },
+                    "kind": { "type": "string", "enum": ["decision", "risk"], "description": "Optional. Pins the card to the top of the user's comments." },
+                    "options": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": MAX_OPTIONS, "description": "The choices for a decision, a few words each, your recommendation first." },
                     "prefix": { "type": "string", "description": "Optional text immediately before the quote, to disambiguate repeated phrases." },
                     "suffix": { "type": "string", "description": "Optional text immediately after the quote." },
                     "lineHint": {
@@ -2111,7 +2279,8 @@ fn call_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, Str
             let text = read_doc(path)?;
             let hint = line_hint_arg(args.get("lineHint"), line_count(&text))?;
             let has_hint = hint.is_some();
-            let mut a = claude_annotation(path, quote, note, prefix, suffix, hint);
+            let (kind, options) = card_args(args)?;
+            let mut a = Annotation { kind, options, ..claude_annotation(path, quote, note, prefix, suffix, hint) };
             let r = resolve_anchor(&text, &a);
             // A missing quote resolves to "drifted" when the line hint is in
             // range and "orphaned" otherwise; neither means the text is there.
@@ -2174,13 +2343,26 @@ fn tool_error(message: &str) -> Value {
     json!({ "content": [ { "type": "text", "text": message } ], "isError": true })
 }
 
+/// What Claude is told about Glance at the start of every session. Only plan
+/// cards need saying up front: by the time a skill would load, the plan is in.
+/// `plan_cards` reads the two sections it asks for.
+const PLAN_CARD_INSTRUCTIONS: &str = "The user reviews your plans in Glance and often skims them, so Glance pins two sections of the plan file as cards. In plan mode, write them near the top of the plan, before you call ExitPlanMode. `## Decisions for you`: one bullet per choice you made that the user could reasonably make differently and that would change the work. The bullet is the question on one line, with 2 to 4 short nested bullets as the options, yours marked `(recommended)`; write the plan as if it were chosen. `## Risks`: one bullet per thing that could break, lose data or be hard to undo, on one line. At most 3 decisions and 2 risks, only real ones; leave a section out when it would be empty. When a plan comes back with a decision answered, update the plan to match and take that decision out of the section.";
+
+fn initialize_result(plan_review: bool) -> Value {
+    let mut out = json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": { "tools": {}, "resources": {} },
+        "serverInfo": { "name": "glance", "version": env!("CARGO_PKG_VERSION") }
+    });
+    if plan_review {
+        out["instructions"] = PLAN_CARD_INSTRUCTIONS.into();
+    }
+    out
+}
+
 fn handle(method: &str, params: &Value, root: Option<&Path>) -> Option<Result<Value, (i64, String)>> {
     match method {
-        "initialize" => Some(Ok(json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": { "tools": {}, "resources": {} },
-            "serverInfo": { "name": "glance", "version": env!("CARGO_PKG_VERSION") }
-        }))),
+        "initialize" => Some(Ok(initialize_result(glance_lib::wake::plan_review_enabled()))),
         "tools/list" => Some(Ok(json!({ "tools": tool_schemas() }))),
         "tools/call" => {
             // An unknown or missing tool name is a protocol error; anything

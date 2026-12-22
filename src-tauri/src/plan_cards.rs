@@ -1,0 +1,264 @@
+//! Decision and risk cards read from a plan's own text. Plan mode asks the user
+//! before every annotation tool call, so Claude writes these as two sections of
+//! the plan instead, and the plan hook pins them before Glance shows it:
+//!
+//! ```text
+//! ## Decisions for you
+//! - Which store should hold the index?
+//!   - SQLite (recommended)
+//!   - A JSON file
+//!
+//! ## Risks
+//! - The migration rewrites the user's only copy.
+//! ```
+
+use crate::anchor::{Annotation, LineHint, Reply};
+use crate::annotations::{push_annotation, unique_id, AnnotationStore};
+
+pub const DECISIONS_HEADING: &str = "Decisions for you";
+pub const RISKS_HEADING: &str = "Risks";
+const MAX_PER_KIND: usize = 5;
+const MAX_OPTIONS: usize = 4;
+const RECOMMENDED: &str = "(recommended)";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanCard {
+    pub kind: &'static str,
+    pub text: String,
+    /// Recommended first; empty for a risk.
+    pub options: Vec<String>,
+    /// 1-indexed line of the item.
+    pub line: usize,
+}
+
+/// `(level, title)` of an ATX heading.
+fn heading(line: &str) -> Option<(usize, &str)> {
+    let level = line.bytes().take_while(|b| *b == b'#').count();
+    let title = line[level..].strip_prefix(' ')?;
+    (1..=6).contains(&level).then(|| (level, title.trim().trim_end_matches('#').trim()))
+}
+
+/// `(indent, text)` of a `-`, `*`, `+`, `1.` or `1)` list item.
+fn item(line: &str) -> Option<(usize, &str)> {
+    let body = line.trim_start();
+    let digits = body.bytes().take_while(u8::is_ascii_digit).count();
+    let rest = if digits > 0 { body[digits..].strip_prefix(['.', ')'])? } else { body.strip_prefix(['-', '*', '+'])? };
+    let text = rest.strip_prefix(' ')?.trim();
+    (!text.is_empty()).then_some((line.len() - body.len(), text))
+}
+
+/// The cards a plan declares. A decision with fewer than two options isn't one
+/// the user can answer with a click, so it is left as text.
+pub fn parse(plan: &str) -> Vec<PlanCard> {
+    let mut cards: Vec<PlanCard> = Vec::new();
+    let mut section: Option<(&'static str, usize)> = None;
+    let mut fence: Option<&str> = None;
+    let mut top = 0;
+    for (i, line) in plan.lines().enumerate() {
+        let start = line.trim_start();
+        if let Some(mark) = fence {
+            if start.starts_with(mark) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(mark) = ["```", "~~~"].into_iter().find(|m| start.starts_with(m)) {
+            fence = Some(mark);
+            continue;
+        }
+        if let Some((level, title)) = heading(line) {
+            if title.eq_ignore_ascii_case(DECISIONS_HEADING) {
+                section = Some(("decision", level));
+            } else if title.eq_ignore_ascii_case(RISKS_HEADING) {
+                section = Some(("risk", level));
+            } else if section.is_some_and(|(_, l)| level <= l) {
+                section = None;
+            }
+            top = usize::MAX;
+            continue;
+        }
+        let Some((kind, _)) = section else { continue };
+        let Some((indent, text)) = item(line) else { continue };
+        if indent <= top {
+            top = indent;
+            cards.push(PlanCard { kind, text: text.to_string(), options: Vec::new(), line: i + 1 });
+        } else if kind == "decision" {
+            if let Some(card) = cards.last_mut() {
+                add_option(&mut card.options, text);
+            }
+        }
+    }
+    cards.retain(|c| c.kind == "risk" || (2..=MAX_OPTIONS).contains(&c.options.len()));
+    let mut kept: Vec<PlanCard> = Vec::new();
+    for c in cards {
+        let same_kind = kept.iter().filter(|k| k.kind == c.kind).count();
+        if same_kind < MAX_PER_KIND && !kept.iter().any(|k| k.kind == c.kind && k.text == c.text) {
+            kept.push(c);
+        }
+    }
+    kept
+}
+
+fn add_option(options: &mut Vec<String>, text: &str) {
+    let marked = text.to_ascii_lowercase().ends_with(RECOMMENDED);
+    let text = if marked { text[..text.len() - RECOMMENDED.len()].trim_end() } else { text };
+    if text.is_empty() || options.iter().any(|o| o == text) {
+        return;
+    }
+    options.insert(if marked { 0 } else { options.len() }, text.to_string());
+}
+
+pub fn is_from_plan(a: &Annotation) -> bool {
+    a.extra.get("source").and_then(|v| v.as_str()) == Some("plan")
+}
+
+/// Make the store's plan cards match `cards`. A card the plan no longer lists
+/// is resolved, which is how an answered decision clears after a revision. One
+/// still listed keeps its number, answer and thread, and one the user resolved
+/// stays resolved. The user's comments and Claude's other cards are left alone.
+pub fn sync(store: &mut AnnotationStore, cards: &[PlanCard], now: &str) {
+    let matches = |a: &Annotation, c: &PlanCard| a.kind.as_deref() == Some(c.kind) && a.note == c.text;
+    for a in store.annotations.iter_mut().filter(|a| is_from_plan(a) && a.status == "open") {
+        match cards.iter().find(|c| matches(a, c)) {
+            Some(c) => {
+                a.options = c.options.clone();
+                a.line_hint = LineHint { start: c.line, end: c.line };
+            }
+            None => {
+                a.status = "resolved".into();
+                a.resolved_by = Some("claude".into());
+                a.resolved_at = Some(now.into());
+            }
+        }
+    }
+    for c in cards {
+        let settled = store
+            .annotations
+            .iter()
+            .any(|a| is_from_plan(a) && matches(a, c) && (a.status == "open" || a.resolved_by.as_deref() == Some("user")));
+        if settled {
+            continue;
+        }
+        let mut extra = serde_json::Map::new();
+        extra.insert("source".into(), "plan".into());
+        push_annotation(
+            store,
+            Annotation {
+                id: unique_id(&c.text),
+                quote: c.text.clone(),
+                prefix: String::new(),
+                suffix: String::new(),
+                line_hint: LineHint { start: c.line, end: c.line },
+                note: c.text.clone(),
+                status: "open".into(),
+                author: "claude".into(),
+                created_at: now.into(),
+                number: 0,
+                resolved_by: None,
+                resolved_at: None,
+                replies: Vec::new(),
+                kind: Some(c.kind.into()),
+                options: c.options.clone(),
+                extra,
+            },
+        );
+    }
+}
+
+/// Close every open decision once the plan is approved: Claude has its answers,
+/// so one picked later would never reach it. A decision the user left open says
+/// which option Claude takes.
+pub fn close_decisions(store: &mut AnnotationStore, now: &str) {
+    for a in store.annotations.iter_mut().filter(|a| a.kind.as_deref() == Some("decision") && a.status == "open") {
+        if a.is_undecided() {
+            let pick = a.options.first().map(|o| format!(": {o}")).unwrap_or_default();
+            a.replies.push(Reply {
+                author: "claude".into(),
+                text: format!("Approved without an answer, so I'm going with my recommendation{pick}"),
+                created_at: now.into(),
+            });
+        }
+        a.status = "resolved".into();
+        a.resolved_by = Some("claude".into());
+        a.resolved_at = Some(now.into());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAN: &str = "# Sync\n\n## Decisions for you\n\n1. Which **store**?\n   - A JSON file\n   - SQLite (recommended)\n2. Only one option?\n   - Yes\n\n### Note\n- Which sync?\n  - iCloud\n  - Git\n\n## Decisions already made\n- Not a card\n  - a\n  - b\n\n## Risks\n- Rewrites the only copy.\n  - detail\n```\n## Risks\n- in code\n```\n\n## Open risks\n- not this one\n";
+
+    fn texts(cards: &[PlanCard]) -> Vec<(&str, &str, Vec<&str>, usize)> {
+        cards.iter().map(|c| (c.kind, c.text.as_str(), c.options.iter().map(String::as_str).collect(), c.line)).collect()
+    }
+
+    #[test]
+    fn reads_only_the_two_sections_and_puts_the_recommendation_first() {
+        assert_eq!(
+            texts(&parse(PLAN)),
+            vec![
+                ("decision", "Which **store**?", vec!["SQLite", "A JSON file"], 5),
+                ("decision", "Which sync?", vec!["iCloud", "Git"], 12),
+                ("risk", "Rewrites the only copy.", vec![], 22),
+            ]
+        );
+        assert!(parse("# Plan\n\n- a\n  - b\n  - c\n").is_empty());
+    }
+
+    #[test]
+    fn caps_cards_and_skips_repeats() {
+        let many: String = (0..9).map(|i| format!("- r{}\n", i / 2)).collect();
+        assert_eq!(parse(&format!("## Risks\n{many}{many}- six\n- seven\n")).len(), MAX_PER_KIND);
+    }
+
+    #[test]
+    fn sync_adds_keeps_answers_clears_dropped_cards_and_respects_the_users_resolve() {
+        let mut store = AnnotationStore::default();
+        sync(&mut store, &parse(PLAN), "t1");
+        assert_eq!(store.annotations.iter().map(|a| a.number).collect::<Vec<_>>(), vec![1, 2, 3]);
+        store.annotations[0].replies.push(Reply { author: "user".into(), text: "SQLite".into(), created_at: "t".into() });
+        store.annotations[2].status = "resolved".into();
+        store.annotations[2].resolved_by = Some("user".into());
+        let mut pointer = store.annotations[0].clone();
+        pointer.id = "own".into();
+        pointer.extra.clear();
+        store.annotations.push(pointer);
+
+        sync(&mut store, &parse(PLAN), "t2");
+        assert_eq!(store.annotations.len(), 4);
+        assert_eq!((store.annotations[0].status.as_str(), store.annotations[0].replies.len()), ("open", 1));
+
+        sync(&mut store, &[], "t3");
+        let state: Vec<_> = store.annotations.iter().map(|a| (a.status.as_str(), a.resolved_by.as_deref())).collect();
+        assert_eq!(state, vec![("resolved", Some("claude")), ("resolved", Some("claude")), ("resolved", Some("user")), ("open", None)]);
+
+        sync(&mut store, &parse(PLAN), "t4");
+        assert_eq!(store.annotations.len(), 6, "a question asked again after it cleared gets a new card; one the user resolved doesn't");
+    }
+
+    #[test]
+    fn approving_closes_decisions_and_leaves_risks_and_comments() {
+        let mut store = AnnotationStore::default();
+        sync(&mut store, &parse(PLAN), "t1");
+        let at = store.annotations.iter().position(|a| a.is_undecided()).unwrap();
+        store.annotations[at].replies.push(Reply { author: "user".into(), text: "my own idea".into(), created_at: "t".into() });
+        let mut comment = store.annotations[at].clone();
+        comment.id = "mine".into();
+        comment.kind = None;
+        store.annotations.push(comment);
+
+        close_decisions(&mut store, "t2");
+        for a in &store.annotations {
+            let decision = a.kind.as_deref() == Some("decision");
+            assert_eq!(a.status == "resolved", decision, "{}", a.note);
+        }
+        assert_eq!(store.annotations[at].replies.len(), 1, "an answered card needs no note");
+        let open: Vec<_> = store.annotations.iter().filter(|a| a.kind.as_deref() == Some("decision") && a.last_author() == "claude").collect();
+        assert!(!open.is_empty());
+        for a in open {
+            assert!(a.replies[0].text.ends_with(&format!("going with my recommendation: {}", a.options[0])), "{}", a.replies[0].text);
+        }
+    }
+}

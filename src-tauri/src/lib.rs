@@ -1,6 +1,7 @@
 pub mod anchor;
 pub mod annotations;
 pub mod plan;
+pub mod plan_cards;
 pub mod reviewed;
 pub mod wake;
 mod cli;

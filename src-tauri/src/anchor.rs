@@ -33,10 +33,28 @@ pub struct Annotation {
     /// user's answers. Absent from stores written before replies existed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub replies: Vec<Reply>,
+    /// Set on Claude's cards that ask or warn: "decision" (a question with
+    /// `options`, the recommended one first, answered by a reply) or "risk".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
     /// Fields this version doesn't know (written by a newer or older Glance),
     /// kept so a rewrite doesn't drop them.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Annotation {
+    /// Who spoke last on the thread: the one the other side is waiting to hear from.
+    pub fn last_author(&self) -> &str {
+        self.replies.last().map_or(&self.author, |r| &r.author)
+    }
+
+    /// An open decision the user hasn't answered.
+    pub fn is_undecided(&self) -> bool {
+        self.kind.as_deref() == Some("decision") && self.status == "open" && self.last_author() == "claude"
+    }
 }
 
 /// One message in an annotation's reply thread. `author` is "user" or "claude".
@@ -213,6 +231,8 @@ mod tests {
             resolved_by: None,
             resolved_at: None,
             replies: Vec::new(),
+            kind: None,
+            options: Vec::new(),
             extra: Default::default(),
         }
     }

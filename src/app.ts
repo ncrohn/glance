@@ -43,7 +43,7 @@ import { relayoutGutterMarkers } from "./annotation-ui";
 import { mountBlockEditor, mountEditor, type BlockEditorHandle, type EditorHandle } from "./editor";
 import { appendTarget, caretInSource, fenceBody, sliceLines, spliceLines, splicedCount, trimBlankTail } from "./block-edit";
 import { decideReload } from "./reload";
-import { commentsForClaude, decisionToast, planBarText, type PlanDecision } from "./plan-review";
+import { decisionToast, planBarText, planTally, type PlanDecision } from "./plan-review";
 import { decidePlan, planReview } from "./ipc";
 import { parentDir, tabMenuEntries, tabsToClose, type TabMenuAction } from "./tab-menu";
 import { restoreTarget, lineAtOffset, offsetForLine, type LineBlock } from "./scroll-restore";
@@ -190,7 +190,8 @@ async function loadAnnotations(absPath: string): Promise<void> {
   render();
   const doc = state.docs.find((d) => d.absPath === absPath);
   if (!doc) return;
-  const act = diffActivity(prev, next);
+  // The approval message already says what became of the plan's decisions.
+  const act = diffActivity(prev, next.filter((a) => !(a.status === "resolved" && closedCards.delete(a.id))));
   const ids = [...act.resolved, ...act.replied];
   if (ids.length === 0) return;
   if (doc.id === state.activeId) {
@@ -233,6 +234,11 @@ const answering = new Set<string>();
 // Tokens already answered. The hook takes a moment to pick an answer up, and
 // until it does the plan still reads as waiting.
 const answered = new Set<string>();
+// Decision cards on a plan that is being approved. The hook resolves them when it
+// picks the approval up; an option clicked before then would never reach Claude.
+const closedCards = new Set<string>();
+// absPath → comment changes still being written, which an answer has to wait for.
+const savingComments = new Map<string, Set<Promise<boolean>>>();
 
 // Whether a session is waiting on this doc. Asked on every open, including one
 // that lands on a tab already here: a revised plan comes back under its old path.
@@ -272,28 +278,39 @@ function schedulePlanPoll(): void {
 // whether to keep unsaved edits.
 async function answerPlan(absPath: string, decision: PlanDecision, save = true): Promise<void> {
   const token = planReviews.get(absPath);
-  const doc = state.docs.find((d) => d.absPath === absPath);
+  let doc = state.docs.find((d) => d.absPath === absPath);
   if (!token || !doc || answering.has(absPath)) return;
-  const comments = commentsForClaude(doc.annotations);
-  if (decision === "send_back" && !comments && !isDirty(doc) && toLf(doc.diskContent) === planText.get(token)) {
+  let tally = planTally(doc.annotations);
+  if (decision === "send_back" && !tally.toSend && !isDirty(doc) && toLf(doc.diskContent) === planText.get(token)) {
     showToast("Comment on the plan or edit it first, so Claude knows what to change.");
     return;
   }
   answering.add(absPath);
-  renderPlanBar();
+  const closing = decision === "approve" ? doc.annotations.filter((a) => a.kind === "decision" && a.status === "open").map((a) => a.id) : [];
+  for (const id of closing) closedCards.add(id);
+  render();
+  let sent = false;
   try {
+    const saving = savingComments.get(absPath);
+    if (decision !== "release" && saving?.size) {
+      if (!(await Promise.all(saving)).every(Boolean)) return;
+      doc = state.docs.find((d) => d.absPath === absPath) ?? doc;
+      tally = planTally(doc.annotations);
+    }
     // Claude reads the plan from disk, so the user's edits have to be there.
     if (save && isDirty(doc) && !(await saveDoc(doc.id))) return;
     await decidePlan(absPath, token, decision);
+    sent = true;
     answered.add(token);
     planReviews.delete(absPath);
     planText.delete(token);
-    showToast(decisionToast(decision, comments));
+    showToast(decisionToast(decision, tally));
   } catch (err) {
     showToast(`Your answer didn't reach Claude. ${err}`, { ms: ERROR_TOAST_MS });
   } finally {
     answering.delete(absPath);
-    renderPlanBar();
+    if (!sent) for (const id of closing) closedCards.delete(id);
+    render();
   }
 }
 
@@ -304,12 +321,15 @@ function renderPlanBar(): void {
   document.body.classList.toggle("plan-waiting", !!token);
   if (!doc || !token) return;
   if (!planText.has(token)) planText.set(token, toLf(doc.diskContent));
-  const comments = commentsForClaude(doc.annotations);
+  const tally = planTally(doc.annotations);
+  // Picking options alone doesn't call for a revision: Claude follows the
+  // picks when it starts. Written comments usually do.
+  const wantsRevision = tally.toSend > tally.answers;
   const bar = el("div", "plan-bar");
   bar.id = "plan-bar";
   bar.setAttribute("role", "region");
   bar.setAttribute("aria-label", "Plan review");
-  const text = el("span", "plan-bar-text", planBarText(comments));
+  const text = el("span", "plan-bar-text", planBarText(tally));
   text.setAttribute("role", "status");
   bar.appendChild(text);
   const button = (label: string, title: string, decision: PlanDecision, cls = "") => {
@@ -320,8 +340,8 @@ function renderPlanBar(): void {
     bar.appendChild(b);
   };
   button("Answer in Claude", "Save your edits and use Claude's own approval prompt. Comments stay in Glance", "release", "quiet");
-  button("Send back", "Send your comments and edits, and ask Claude to revise the plan", "send_back", comments ? "primary" : "");
-  button("Approve", "Save your edits and let Claude start", "approve", comments ? "" : "primary");
+  button("Send back", "Send your comments and edits, and ask Claude to revise the plan", "send_back", wantsRevision ? "primary" : "");
+  button("Approve", "Save your edits and let Claude start", "approve", wantsRevision ? "" : "primary");
   document.getElementById("workspace")?.after(bar);
 }
 
@@ -329,7 +349,7 @@ function renderPlanBar(): void {
 // on-disk truth; on failure put back the list from before the change and say
 // why. Resolves true when the store accepted the write.
 function persistComments(absPath: string, before: Annotation[], write: Promise<unknown>): Promise<boolean> {
-  return write.then(
+  const saved = write.then(
     () => loadAnnotations(absPath).then(() => true),
     (err) => {
       state = setDocAnnotations(state, absPath, before);
@@ -338,6 +358,10 @@ function persistComments(absPath: string, before: Annotation[], write: Promise<u
       return false;
     },
   );
+  const saving = savingComments.get(absPath) ?? new Set();
+  savingComments.set(absPath, saving.add(saved));
+  void saved.finally(() => saving.delete(saved));
+  return saved;
 }
 
 // absPath → the newest resolve started for it, so a slower resolve for older
@@ -513,6 +537,7 @@ function renderRailFor(): void {
     },
   }, {
     pref: railPref,
+    closedCards,
     resolvedOpen,
     onTogglePref: () => {
       railPref = railPref === "collapsed" ? "open" : "collapsed";

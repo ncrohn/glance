@@ -226,6 +226,8 @@ A `Glance:` line that arrives while you are idle, or with a prompt, saying the u
 
 Use `add_annotation(path: "<absolute-path>", quote: "<verbatim text>", note: "<one line>")` for a "look here" the user should see in the document: a risk you noticed, a section that needs their decision. `quote` must be copied verbatim from the file (the call fails otherwise); `note` is one line. It appears in Glance as a numbered card marked as yours, and the user resolves or deletes it like any other. Use it sparingly, and never to restate what you already said in chat.
 
+When you need the user to choose, add `kind: "decision"` and `options` (2 to 4 short choices, your recommendation first). The card gets a button per option, and their pick comes back as a reply. Act on it, then resolve the card. Use `kind: "risk"` for something that could break, lose data or be hard to undo. Both are pinned above the other comments.
+
 ## Etiquette
 
 - Your tools are `list_annotations`, `get_annotation`, `resolve_annotation`, `reply_annotation`, `add_annotation`. Annotations you create show as yours.
