@@ -1700,6 +1700,7 @@ body.rail-resizing #rail { transition: none; }
 .note-option:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .note-option[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--bg); }
 .note-option:disabled { cursor: default; }
+.note-option:disabled:not([aria-pressed="true"]) { opacity: 0.5; }
 .note-option-hint { flex: 0 0 auto; font: 600 10px/1 var(--font-mono); color: var(--faint); }
 .note-option[aria-pressed="true"] .note-option-hint { color: inherit; }
 .note-replies { display: flex; flex-direction: column; gap: 4px; margin-left: 10px; border-left: 2px solid var(--border); padding-left: 8px; }

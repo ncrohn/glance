@@ -188,7 +188,11 @@ pub fn close_decisions(store: &mut AnnotationStore, now: &str) {
             let pick = a.options.first().map(|o| format!(": {o}")).unwrap_or_default();
             a.replies.push(Reply {
                 author: "claude".into(),
-                text: format!("Approved without an answer, so I'm going with my recommendation{pick}"),
+                text: if a.replies.iter().any(|r| r.author == "user") {
+                    format!("Approved without picking an option. Unless your replies say otherwise, I'm going with my recommendation{pick}")
+                } else {
+                    format!("Approved without an answer, so I'm going with my recommendation{pick}")
+                },
                 created_at: now.into(),
             });
         }

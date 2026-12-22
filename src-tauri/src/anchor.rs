@@ -55,10 +55,10 @@ impl Annotation {
         self.kind.as_deref() == Some("decision")
     }
 
-    /// An open decision the user has said nothing on. One they answered stays
-    /// answered when Claude replies.
+    /// An open decision waiting on the user. A pick stands when Claude replies;
+    /// after words, which may have been a question, it is the user's turn again.
     pub fn is_undecided(&self) -> bool {
-        self.is_decision() && self.status == "open" && !self.replies.iter().any(|r| r.author == "user")
+        self.is_decision() && self.status == "open" && self.last_author() == "claude" && !self.is_picked()
     }
 
     /// Whether the user's last word on this decision is one of its options.

@@ -563,16 +563,16 @@ fn run_guard() -> i32 {
     }
 }
 
-/// Whether a comment goes to Claude with the user's answer. A decision they
-/// answered still does after Claude replies on it: the answer stands.
+/// Whether a comment goes to Claude with the user's answer. A pick on a
+/// decision still does after Claude replies on it: the pick stands.
 fn sends(a: &Annotation) -> bool {
-    a.status == "open" && (a.last_author() == "user" || (a.is_decision() && !a.is_undecided()))
+    a.status == "open" && (a.last_author() == "user" || a.is_picked())
 }
 
 /// The user's half of a plan review: the comments still waiting on Claude, as
 /// text for Claude. A comment counts while it is open and the user spoke last;
 /// one Claude has answered is the user's to reply to, unless it is a decision
-/// they had already answered. `None` when there are none.
+/// with an option picked. `None` when there are none.
 fn plan_comments(store: &AnnotationStore, text: &str) -> Option<(usize, String)> {
     let mut open: Vec<&Annotation> = store
         .annotations
@@ -596,15 +596,14 @@ fn plan_comments(store: &AnnotationStore, text: &str) -> Option<(usize, String)>
             }
             let who = if a.author == "claude" { " (yours)" } else { "" };
             let what = if a.kind.as_deref() == Some("decision") { "Decision" } else { "Comment" };
-            let mut out = format!("{what} {}{who} [id {}] ({at}, on \"{quote}\"): {}", a.number, a.id, a.note);
-            for r in &a.replies {
-                let who = if r.author == "claude" { "You" } else { "User" };
-                out.push_str(&format!("\n  {who}: {}", r.text));
-            }
-            out
+            format!("{what} {}{who} [id {}] ({at}, on \"{quote}\"): {}{}", a.number, a.id, a.note, thread(a))
         })
         .collect();
     Some((lines.len(), lines.join("\n")))
+}
+
+fn thread(a: &Annotation) -> String {
+    a.replies.iter().map(|r| format!("\n  {}: {}", if r.author == "claude" { "You" } else { "User" }, r.text)).collect()
 }
 
 const PLAN_QUOTE_MAX: usize = 120;
@@ -646,9 +645,13 @@ fn plan_output(
             if !undecided.is_empty() {
                 let lines: Vec<String> = undecided
                     .iter()
-                    .map(|a| format!("Decision {} (yours) [id {}]: {} Go with: {}", a.number, a.id, a.note, a.options.first().map_or("your recommendation", |o| o)))
+                    .map(|a| {
+                        let pick = a.options.first().map_or("your recommendation", |o| o);
+                        format!("Decision {} (yours) [id {}]: {} Go with: {pick}{}", a.number, a.id, a.note, thread(a))
+                    })
                     .collect();
-                context.push(format!("The user approved the plan in Glance without answering these, so go with your recommendation:\n{}", lines.join("\n")));
+                let unless = if undecided.iter().any(|a| a.replies.iter().any(|r| r.author == "user")) { ", unless the user's replies say otherwise" } else { "" };
+                context.push(format!("The user approved the plan in Glance without answering these, so go with your recommendation{unless}:\n{}", lines.join("\n")));
             }
             if !context.is_empty() {
                 out["additionalContext"] = context.join("\n\n").into();
@@ -866,6 +869,13 @@ mod tests {
         assert!(context.contains("User: Postgres\n  You: Needs a new table") && !context.contains("without answering"), "{context}");
         glance_lib::plan_cards::close_decisions(&mut picked, "t");
         assert_eq!((picked.annotations[0].status.as_str(), picked.annotations[0].replies.len()), ("resolved", 2));
+
+        let mut answered = card("decision", vec![reply("user", "what does that cost?"), reply("claude", "Nothing extra.")]);
+        let context = run(Decision::Approve, &answered)["additionalContext"].as_str().unwrap().to_string();
+        assert!(context.contains("unless the user's replies say otherwise:\nDecision 1 (yours) [id p]: Which store? Go with: Redis\n  User: what does that cost?\n  You: Nothing extra."), "{context}");
+        assert!(!context.contains("left 1 comment"), "{context}");
+        glance_lib::plan_cards::close_decisions(&mut answered, "t");
+        assert!(answered.annotations[0].replies[2].text.contains("Unless your replies say otherwise"));
 
         let back = |store: &AnnotationStore| run(Decision::SendBack, store)["permissionDecisionReason"].as_str().unwrap().to_string();
         let pick = back(&card("decision", vec![reply("user", "Postgres")]));

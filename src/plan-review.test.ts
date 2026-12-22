@@ -29,7 +29,8 @@ describe("plan review", () => {
       decision({ replies: [reply("user", "Postgres")] }),
       decision({ replies: [reply("user", "neither, use SQLite")] }),
       decision({ replies: [reply("user", "Postgres"), reply("claude", "Which version?")] }),
-    ])).toEqual({ toSend: 3, answers: 2, undecided: 1 });
+      decision({ replies: [reply("user", "what does it cost?"), reply("claude", "Nothing")] }),
+    ])).toEqual({ toSend: 3, answers: 2, undecided: 2 });
   });
 
   it("says what is waiting and what was sent", () => {

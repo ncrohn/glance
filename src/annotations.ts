@@ -46,10 +46,10 @@ export function pickedOption(a: Annotation): string | null {
   return last != null && (a.options ?? []).includes(last) ? last : null;
 }
 
-/** An open decision the user has said nothing on. One they answered stays
- *  answered when Claude replies. */
+/** An open decision waiting on the user. A pick stands when Claude replies; after
+ *  words, which may have been a question, it is the user's turn again. */
 export function isUndecided(a: Annotation): boolean {
-  return a.kind === "decision" && a.status === "open" && !(a.replies ?? []).some((r) => r.author === "user");
+  return a.kind === "decision" && a.status === "open" && lastAuthor(a) === "claude" && pickedOption(a) == null;
 }
 
 export interface Reply {
