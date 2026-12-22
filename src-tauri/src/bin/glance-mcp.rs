@@ -609,12 +609,14 @@ fn thread(a: &Annotation) -> String {
 const PLAN_QUOTE_MAX: usize = 120;
 
 /// What the hook prints for Claude Code: its `PreToolUse` decision, or `None`
-/// to leave the user with the normal approval prompt. `text` is the plan file
-/// after the user's edits; `tool_input.plan` is what Claude submitted.
+/// to leave the user with the normal approval prompt. `shown` is the plan as
+/// Glance opened it and `text` the file now, after the user's edits;
+/// `tool_input.plan` is what Claude submitted.
 fn plan_output(
     decision: glance_lib::plan::Decision,
     tool_input: &Value,
     path: &str,
+    shown: &str,
     text: &str,
     store: &AnnotationStore,
 ) -> Option<Value> {
@@ -658,32 +660,31 @@ fn plan_output(
             }
         }
         Decision::SendBack => {
-            let edited = tool_input.get("plan").and_then(Value::as_str).is_some_and(|p| p.trim() != text.trim());
+            let edited = shown.trim() != text.trim();
+            let differs = tool_input.get("plan").and_then(Value::as_str).is_some_and(|p| p.trim() != text.trim());
             let mut reason = match &comments {
                 Some((n, lines)) => format!("The user read the plan in Glance and sent it back with {}.\n{lines}", count(*n)),
                 None => "The user read the plan in Glance and sent it back.".to_string(),
             };
             if edited {
                 reason.push_str(&format!("\nThey also edited the plan file, so read {path} again before you change it, and keep their edits."));
+            } else if differs {
+                reason.push_str(&format!("\nGlance has moved your last replies out of the plan file, so read {path} again before you change it."));
             }
             reason.push_str("\nRevise the plan file, then submit the plan again.");
-            let plan_card = |pred: fn(&Annotation) -> bool| store.annotations.iter().any(|a| sends(a) && glance_lib::plan_cards::is_from_plan(a) && pred(a));
-            if plan_card(Annotation::is_decision) {
+            if store.annotations.iter().any(|a| sends(a) && a.is_decision() && glance_lib::plan_cards::is_from_plan(a)) {
                 reason.push_str(&format!(
                     " Work each answered decision into the plan and take it out of \"{}\"; its card clears when you submit.",
                     glance_lib::plan_cards::DECISIONS_HEADING
                 ));
             }
-            if plan_card(|a| !a.is_picked()) {
+            if store.annotations.iter().any(|a| sends(a) && !(a.is_picked() && glance_lib::plan_cards::is_from_plan(a))) {
                 reason.push_str(&format!(
-                    " If a reply on a decision or risk asks a question, answer it with reply_annotation(path: \"{path}\", id, text) and leave that item in the plan. If you worked a reply on a risk into the plan and the risk is still listed, say so with reply_annotation."
+                    " Answer the rest in the plan file, not with a Glance tool, which would stop to ask the user's permission each time: end the plan with a section headed exactly `## {}`, with one bullet per comment. Write `- <number> (done): <what you changed>` for one you dealt with, or `- <number>: <answer>` for a question, and keep a decision or risk they asked about in the plan. Glance moves these onto the comments and takes the section out.",
+                    glance_lib::plan_cards::REPLIES_HEADING
                 ));
             }
-            if store.annotations.iter().any(|a| sends(a) && !glance_lib::plan_cards::is_from_plan(a)) {
-                reason.push_str(&format!(
-                    " Before you do, call resolve_annotation(path: \"{path}\", id, note) for each comment you addressed. If one asks a question, answer it with reply_annotation instead and leave it open."
-                ));
-            }
+            reason.push_str(" Change the plan with your file editing tool, not a shell command, which would ask too.");
             out["permissionDecision"] = "deny".into();
             out["permissionDecisionReason"] = reason.into();
         }
@@ -717,17 +718,26 @@ fn show_plan(doc: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-/// Pin the plan's decisions and risks before Glance opens it. A failure only
-/// costs the cards: the plan still says the same things.
-fn pin_plan_cards(doc: &str) {
-    let Ok(text) = std::fs::read_to_string(doc) else { return };
-    let cards = glance_lib::plan_cards::parse(&text);
+/// Get the plan ready to show: move Claude's replies onto their comments, then
+/// pin its decisions and risks. Returns the plan as the user will see it. A
+/// failure only costs the cards: the plan still says the same things.
+fn pin_plan_cards(doc: &str) -> String {
+    let Ok(mut text) = std::fs::read_to_string(doc) else { return String::new() };
     let key = glance_lib::annotations::doc_key(doc);
+    let now = now_iso8601();
+    if let Some((replies, rest)) = glance_lib::plan_cards::take_replies(&text) {
+        let applied = mutate_store_with_key(doc, &key, |s| glance_lib::plan_cards::apply_replies(s, &replies, &now));
+        let path = std::fs::canonicalize(doc).unwrap_or_else(|_| doc.into());
+        if applied == Ok(true) && glance_lib::annotations::write_atomic(&path, rest.as_bytes()).is_ok() {
+            text = rest;
+        }
+    }
+    let cards = glance_lib::plan_cards::parse(&text);
     let has_cards = read_store_with_key(doc, &key).is_ok_and(|s| s.annotations.iter().any(glance_lib::plan_cards::is_from_plan));
     if !cards.is_empty() || has_cards {
-        let now = now_iso8601();
         let _ = mutate_store_with_key(doc, &key, |s| glance_lib::plan_cards::sync(s, &cards, &now));
     }
+    text
 }
 
 /// The plan's comments as the user left them. An approval closes the decisions
@@ -761,10 +771,11 @@ fn run_plan() {
     // SAFETY: getppid has no preconditions.
     let parent = unsafe { libc::getppid() };
     let parented = move || unsafe { libc::getppid() } == parent;
-    let decision = glance_lib::plan::hold(&base, doc, &new_token(), || { pin_plan_cards(doc); show_plan(doc) }, &pid_alive, &parented, &PLAN_LIMITS);
+    let shown = std::cell::RefCell::new(String::new());
+    let decision = glance_lib::plan::hold(&base, doc, &new_token(), || { shown.replace(pin_plan_cards(doc)); show_plan(doc) }, &pid_alive, &parented, &PLAN_LIMITS);
     let Ok(text) = std::fs::read_to_string(doc) else { return };
     let store = answers(doc, decision == glance_lib::plan::Decision::Approve);
-    if let Some(out) = plan_output(decision, tool_input, doc, &text, &store) {
+    if let Some(out) = plan_output(decision, tool_input, doc, &shown.into_inner(), &text, &store) {
         println!("{out}");
     }
 }
@@ -790,7 +801,7 @@ mod tests {
         };
         let input = json!({ "plan": text, "planFilePath": "/p.md" });
 
-        let out = plan_output(Decision::SendBack, &input, "/p.md", text, &store).unwrap();
+        let out = plan_output(Decision::SendBack, &input, "/p.md", text, text, &store).unwrap();
         let out = &out["hookSpecificOutput"];
         assert_eq!((&out["hookEventName"], &out["permissionDecision"]), (&json!("PreToolUse"), &json!("deny")));
         let reason = out["permissionDecisionReason"].as_str().unwrap();
@@ -798,19 +809,23 @@ mod tests {
         assert!(reason.contains("  You: Which day?\n  User: Friday"), "{reason}");
         assert!(!reason.contains("[id b]") && !reason.contains("[id d]") && !reason.contains("edited the plan file"), "{reason}");
 
-        let edited = plan_output(Decision::SendBack, &input, "/p.md", "# Plan\n\nmine\n", &AnnotationStore::default()).unwrap();
+        let edited = plan_output(Decision::SendBack, &input, "/p.md", text, "# Plan\n\nmine\n", &AnnotationStore::default()).unwrap();
         let reason = edited["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
-        assert!(reason.contains("read /p.md again") && !reason.contains("resolve_annotation"), "{reason}");
+        assert!(reason.contains("also edited") && reason.contains("read /p.md again") && !reason.contains("Replies to your comments"), "{reason}");
+        let moved = json!({ "plan": "# Plan\n\n## Replies to your comments\n- 1: ok\n", "planFilePath": "/p.md" });
+        let moved = plan_output(Decision::SendBack, &moved, "/p.md", "# Plan\n", "# Plan\n", &AnnotationStore::default()).unwrap();
+        let reason = moved["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+        assert!(!reason.contains("also edited") && reason.contains("read /p.md again"), "{reason}");
 
-        let out = plan_output(Decision::Approve, &input, "/p.md", text, &store).unwrap();
+        let out = plan_output(Decision::Approve, &input, "/p.md", text, text, &store).unwrap();
         let out = &out["hookSpecificOutput"];
         assert_eq!((&out["permissionDecision"], &out["updatedInput"]), (&json!("allow"), &input));
         let context = out["additionalContext"].as_str().unwrap();
         assert!(context.contains("Comment 1 [id a]") && context.contains("resolve_annotation(path: \"/p.md\""), "{context}");
-        let out = plan_output(Decision::Approve, &input, "/p.md", text, &AnnotationStore::default()).unwrap();
+        let out = plan_output(Decision::Approve, &input, "/p.md", text, text, &AnnotationStore::default()).unwrap();
         assert!(out["hookSpecificOutput"].get("additionalContext").is_none());
 
-        assert_eq!(plan_output(Decision::Release, &input, "/p.md", text, &store), None);
+        assert_eq!(plan_output(Decision::Release, &input, "/p.md", text, text, &store), None);
 
         let decision = |id: &str, n: u32, replies: Vec<Reply>| Annotation {
             author: "claude".into(),
@@ -825,17 +840,17 @@ mod tests {
             annotations: vec![decision("p", 1, vec![reply("user", "Postgres")]), decision("q", 2, vec![]), risk],
             ..Default::default()
         };
-        let back = plan_output(Decision::SendBack, &input, "/p.md", text, &store).unwrap();
+        let back = plan_output(Decision::SendBack, &input, "/p.md", text, text, &store).unwrap();
         let reason = back["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
-        assert!(reason.contains("resolve_annotation") && !reason.contains("Decisions for you"), "{reason}");
+        assert!(reason.contains("`## Replies to your comments`") && !reason.contains("resolve_annotation") && !reason.contains("Decisions for you"), "{reason}");
         let mut from_plan = decision("p", 1, vec![reply("user", "Postgres")]);
         from_plan.extra.insert("source".into(), "plan".into());
         let only_plan = AnnotationStore { annotations: vec![from_plan], ..Default::default() };
-        let back = plan_output(Decision::SendBack, &input, "/p.md", text, &only_plan).unwrap();
+        let back = plan_output(Decision::SendBack, &input, "/p.md", text, text, &only_plan).unwrap();
         let reason = back["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
-        assert!(!reason.contains("resolve_annotation") && reason.contains("take it out of \"Decisions for you\""), "{reason}");
+        assert!(!reason.contains("Replies to your comments") && reason.contains("take it out of \"Decisions for you\""), "{reason}");
 
-        let out = plan_output(Decision::Approve, &input, "/p.md", text, &store).unwrap();
+        let out = plan_output(Decision::Approve, &input, "/p.md", text, text, &store).unwrap();
         let context = out["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
         assert!(context.contains("left 1 comment on it"), "{context}");
         assert!(context.contains("Decision 1 (yours) [id p] (line 3, on \"Use Redis.\"): Which store?\n  User: Postgres"), "{context}");
@@ -862,7 +877,7 @@ mod tests {
             a.extra.insert("source".into(), "plan".into());
             AnnotationStore { annotations: vec![a], ..Default::default() }
         };
-        let run = |d: Decision, store: &AnnotationStore| plan_output(d, &input, "/p.md", "Use Redis.\n", store).unwrap()["hookSpecificOutput"].clone();
+        let run = |d: Decision, store: &AnnotationStore| plan_output(d, &input, "/p.md", "Use Redis.\n", "Use Redis.\n", store).unwrap()["hookSpecificOutput"].clone();
 
         let mut picked = card("decision", vec![reply("user", "Postgres"), reply("claude", "Needs a new table. Still want it?")]);
         let context = run(Decision::Approve, &picked)["additionalContext"].as_str().unwrap().to_string();
@@ -879,11 +894,11 @@ mod tests {
 
         let back = |store: &AnnotationStore| run(Decision::SendBack, store)["permissionDecisionReason"].as_str().unwrap().to_string();
         let pick = back(&card("decision", vec![reply("user", "Postgres")]));
-        assert!(pick.contains("take it out of") && !pick.contains("asks a question"), "{pick}");
+        assert!(pick.contains("take it out of") && !pick.contains("Replies to your comments"), "{pick}");
         let risk = back(&card("risk", vec![reply("user", "how would we roll back?")]));
-        assert!(risk.contains("asks a question, answer it with reply_annotation") && !risk.contains("take it out of"), "{risk}");
+        assert!(risk.contains("`## Replies to your comments`") && !risk.contains("take it out of"), "{risk}");
         let asked = back(&card("decision", vec![reply("user", "what does that cost?")]));
-        assert!(asked.contains("take it out of") && asked.contains("asks a question"), "{asked}");
+        assert!(asked.contains("take it out of") && asked.contains("`## Replies to your comments`"), "{asked}");
     }
 
     #[test]

@@ -17,6 +17,7 @@ use crate::annotations::{push_annotation, unique_id, AnnotationStore};
 
 pub const DECISIONS_HEADING: &str = "Decisions for you";
 pub const RISKS_HEADING: &str = "Risks";
+pub const REPLIES_HEADING: &str = "Replies to your comments";
 const MAX_PER_KIND: usize = 5;
 const MAX_OPTIONS: usize = 4;
 const RECOMMENDED: &str = "(recommended)";
@@ -179,6 +180,102 @@ pub fn sync(store: &mut AnnotationStore, cards: &[PlanCard], now: &str) {
     }
 }
 
+/// Claude's answer to one comment, written in the plan's replies section as
+/// `- 8: text`, or `- 8 (done): text` for a comment it has dealt with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlanReply {
+    pub number: u32,
+    pub done: bool,
+    pub text: String,
+}
+
+fn reply_item(text: &str) -> Option<PlanReply> {
+    let mut rest = text.trim_start_matches(['*', '#']);
+    for word in ["Comment ", "Decision ", "Risk "] {
+        rest = rest.strip_prefix(word).unwrap_or(rest);
+    }
+    let rest = rest.trim_start_matches('#');
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    let number = rest[..digits].parse().ok()?;
+    let (mark, text) = rest[digits..].split_once(':')?;
+    let done = match mark.trim_matches(['*', ' ']) {
+        "" => false,
+        "(done)" => true,
+        _ => return None,
+    };
+    let text = text.trim_start_matches('*').trim();
+    (!text.is_empty()).then(|| PlanReply { number, done, text: text.to_string() })
+}
+
+/// The replies section of a plan, and the plan without it. `None` when there is
+/// no such section, or when any of it can't be read as replies: then it stays in
+/// the plan, where the user still sees it.
+pub fn take_replies(plan: &str) -> Option<(Vec<PlanReply>, String)> {
+    let mut replies: Vec<PlanReply> = Vec::new();
+    let mut rest = String::new();
+    let mut section: Option<usize> = None;
+    let mut found = false;
+    let mut fence: Option<&str> = None;
+    let mut top = usize::MAX;
+    for line in plan.split_inclusive('\n') {
+        let start = line.trim_start();
+        let fenced = fence.is_some();
+        match fence {
+            Some(mark) if start.starts_with(mark) => fence = None,
+            None => fence = ["```", "~~~"].into_iter().find(|m| start.starts_with(m)),
+            _ => {}
+        }
+        if let Some((level, title)) = heading(line).filter(|_| !fenced) {
+            if title.eq_ignore_ascii_case(REPLIES_HEADING) {
+                section = Some(level);
+                found = true;
+                continue;
+            }
+            if section.is_some_and(|l| level <= l) {
+                section = None;
+            }
+        }
+        if section.is_none() {
+            rest.push_str(line);
+            continue;
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        match item(line).filter(|(indent, _)| !fenced && *indent <= top) {
+            Some((indent, text)) => {
+                top = indent;
+                replies.push(reply_item(text)?);
+            }
+            None => {
+                let last = replies.last_mut()?;
+                last.text.push('\n');
+                last.text.push_str(line.trim());
+            }
+        }
+    }
+    found.then(|| (replies, format!("{}\n", rest.trim_end())))
+}
+
+/// Put Claude's answers on their comments, resolving the ones it is done with.
+/// A plan's own card stays open: it clears when the plan stops listing it. All
+/// or nothing: false, with nothing changed, if a number matches no comment.
+pub fn apply_replies(store: &mut AnnotationStore, replies: &[PlanReply], now: &str) -> bool {
+    if !replies.iter().all(|r| store.annotations.iter().any(|a| a.number == r.number)) {
+        return false;
+    }
+    for r in replies {
+        let Some(a) = store.annotations.iter_mut().find(|a| a.number == r.number && a.status == "open") else { continue };
+        a.replies.push(Reply { author: "claude".into(), text: r.text.clone(), created_at: now.into() });
+        if r.done && !is_from_plan(a) {
+            a.status = "resolved".into();
+            a.resolved_by = Some("claude".into());
+            a.resolved_at = Some(now.into());
+        }
+    }
+    true
+}
+
 /// Close every open decision once the plan is approved: Claude has its answers,
 /// so one picked later would never reach it. A decision the user left open says
 /// which option Claude takes.
@@ -261,6 +358,54 @@ mod tests {
         assert_eq!((store.annotations.len(), store.annotations[0].status.as_str()), (3, "open"));
         assert_eq!(store.annotations[0].quote, "Which store, really?");
         assert_ne!(store.annotations[0].quote, asked);
+    }
+
+    #[test]
+    fn takes_the_replies_section_out_of_the_plan() {
+        let plan = "# Plan\n\nStep 1.\n\n## Replies to your comments\n\n- 8: Yes, once.\n  It shows on launch.\n- **Comment 12 (done):** Dropped step 3.\n\n## Next\n\nStep 2.\n";
+        let (replies, rest) = take_replies(plan).unwrap();
+        assert_eq!(rest, "# Plan\n\nStep 1.\n\n## Next\n\nStep 2.\n");
+        assert_eq!(
+            replies,
+            [
+                PlanReply { number: 8, done: false, text: "Yes, once.\nIt shows on launch.".into() },
+                PlanReply { number: 12, done: true, text: "Dropped step 3.".into() },
+            ]
+        );
+        for kept in [
+            "# Plan\n\n## Replies\n- 8: a feature\n",
+            "# Plan\n```\n## Replies to your comments\n- 8: in code\n```\n",
+            "## Replies to your comments\n- 8: fine\n- the second one: no number\n",
+            "## Replies to your comments\nloose text\n- 8: fine\n",
+            "## Replies to your comments\n- 8, 9 (done): both\n",
+        ] {
+            assert_eq!(take_replies(kept), None, "{kept}");
+        }
+    }
+
+    #[test]
+    fn replies_land_on_their_comments_and_only_done_ones_resolve() {
+        let mut store = AnnotationStore::default();
+        sync(&mut store, &parse(PLAN), "t1");
+        for id in ["mine", "asked"] {
+            let mut c = store.annotations[0].clone();
+            (c.id, c.kind, c.number) = (id.into(), None, 0);
+            c.extra.clear();
+            push_annotation(&mut store, c);
+        }
+        let n = |id: &str, s: &AnnotationStore| s.annotations.iter().find(|a| a.id == id).unwrap().number;
+        let reply = |number: u32, done: bool| PlanReply { number, done, text: "ok".into() };
+        let (mine, asked) = (n("mine", &store), n("asked", &store));
+
+        let before = store.clone();
+        assert!(!apply_replies(&mut store, &[reply(mine, true), reply(999, false)], "t2"));
+        assert_eq!(store, before);
+
+        assert!(apply_replies(&mut store, &[reply(1, true), reply(mine, true), reply(asked, false)], "t2"));
+        let state = |number: u32| store.annotations.iter().find(|a| a.number == number).map(|a| (a.status.as_str(), a.last_author(), a.replies.len())).unwrap();
+        assert_eq!(state(1), ("open", "claude", 1), "a plan's card clears with the plan, not here");
+        assert_eq!(state(mine), ("resolved", "claude", 1));
+        assert_eq!(state(asked), ("open", "claude", 1));
     }
 
     #[test]

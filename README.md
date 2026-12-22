@@ -94,7 +94,7 @@ All paths are derived from the running app's binary location, not this source ch
 When Claude Code finishes a plan and Glance is running, Glance comes to the front with the plan open and a bar along the bottom. If macOS keeps Glance in the background, its Dock icon bounces instead. Edit it or comment on it, then pick one:
 
 - **Approve** saves your edits and lets Claude start. Any open comments go along with it.
-- **Send back** saves your edits and gives Claude your comments. The revised plan comes back to the same tab.
+- **Send back** saves your edits and gives Claude your comments. The revised plan comes back to the same tab, with Claude's answers on your comments.
 - **Answer in Claude** saves your edits and hands the plan to Claude's own approval prompt. Your comments stay in Glance, so Claude won't see them. Closing the tab also hands the plan back.
 
 Claude lists the choices it made and what could go wrong in two sections of the plan, `## Decisions for you` and `## Risks`. Glance pins them above your comments. Click an option to answer a decision, or reply in your own words. If you approve with a decision unanswered, Claude goes with its recommendation. Approving closes the decisions, and each unanswered one says which option Claude took. You can only pick an option while Claude is waiting on the plan.
