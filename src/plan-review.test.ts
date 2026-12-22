@@ -24,6 +24,8 @@ describe("plan review", () => {
     expect(planBarText(0)).toBe("Claude is waiting on this plan.");
     expect(planBarText(1)).toContain("1 comment to send");
     expect(decisionToast("send_back", 2)).toBe("Plan sent back with 2 comments.");
+    expect(decisionToast("release", 0)).toBe("Claude is asking for approval in its own window now.");
+    expect(decisionToast("release", 2)).toContain("It won't see your 2 comments.");
     expect(decisionToast("approve", 0)).toBe("Plan approved.");
   });
 });

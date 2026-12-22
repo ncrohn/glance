@@ -27,6 +27,8 @@ export function decisionToast(decision: PlanDecision, comments: number): string 
     case "send_back":
       return comments ? `Plan sent back with ${count(comments)}.` : "Plan sent back.";
     case "release":
-      return "Claude is asking for approval in its own window now.";
+      return comments
+        ? `Claude is asking for approval in its own window now. It won't see your ${count(comments)}.`
+        : "Claude is asking for approval in its own window now.";
   }
 }

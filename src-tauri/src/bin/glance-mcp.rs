@@ -582,7 +582,7 @@ fn plan_output(
             out["updatedInput"] = tool_input.clone();
             if let Some((n, lines)) = comments {
                 out["additionalContext"] = format!(
-                    "The user approved the plan in Glance and left {} on it. Follow them as you carry out the plan.\n{lines}",
+                    "The user approved the plan in Glance and left {} on it. Follow them as you carry out the plan, and call resolve_annotation(path: \"{path}\", id, note) on each once it is done.\n{lines}",
                     count(n)
                 )
                 .into();
@@ -693,7 +693,8 @@ mod tests {
         let out = plan_output(Decision::Approve, &input, "/p.md", text, &store).unwrap();
         let out = &out["hookSpecificOutput"];
         assert_eq!((&out["permissionDecision"], &out["updatedInput"]), (&json!("allow"), &input));
-        assert!(out["additionalContext"].as_str().unwrap().contains("Comment 1 [id a]"));
+        let context = out["additionalContext"].as_str().unwrap();
+        assert!(context.contains("Comment 1 [id a]") && context.contains("resolve_annotation(path: \"/p.md\""), "{context}");
         let out = plan_output(Decision::Approve, &input, "/p.md", text, &AnnotationStore::default()).unwrap();
         assert!(out["hookSpecificOutput"].get("additionalContext").is_none());
 

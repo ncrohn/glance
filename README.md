@@ -95,9 +95,11 @@ When Claude Code finishes a plan and Glance is running, Glance comes to the fron
 
 - **Approve** saves your edits and lets Claude start. Any open comments go along with it.
 - **Send back** saves your edits and gives Claude your comments. The revised plan comes back to the same tab.
-- **Answer in Claude** hands the plan to Claude's own approval prompt. Closing the tab does the same.
+- **Answer in Claude** saves your edits and hands the plan to Claude's own approval prompt. Your comments stay in Glance, so Claude won't see them. Closing the tab also hands the plan back.
 
 Claude's own prompt also appears when Glance isn't running, when you quit it, or after 29 minutes without an answer. Turn this off with **Glance ▸ Review Claude's plans in Glance**.
+
+While plan review is on, Claude Code's `/plan` sidebar (wide fullscreen terminals, 2.1.346 and later) doesn't open, because Claude Code turns it off when a hook handles finished plans. Turning plan review off removes the hook, and new sessions get the sidebar back.
 
 ### Review loop
 

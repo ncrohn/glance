@@ -230,12 +230,24 @@ const PLAN_POLL_MS = 1000;
 let planPoll: ReturnType<typeof setTimeout> | null = null;
 // Plans with an answer on its way, so a second click can't send another.
 const answering = new Set<string>();
+// Tokens already answered. The hook takes a moment to pick an answer up, and
+// until it does the plan still reads as waiting.
+const answered = new Set<string>();
 
 // Whether a session is waiting on this doc. Asked on every open, including one
 // that lands on a tab already here: a revised plan comes back under its old path.
 async function checkPlan(absPath: string): Promise<void> {
-  const token = await planReview(absPath).catch(() => null);
-  if (!state.docs.some((d) => d.absPath === absPath)) return;
+  const asked = await planReview(absPath).catch(() => null);
+  const token = asked && !answered.has(asked) ? asked : null;
+  if (!state.docs.some((d) => d.absPath === absPath)) {
+    // The tab closed while this was asking. Asking told Claude the plan is on
+    // screen, so hand it back.
+    if (token && !answering.has(absPath)) {
+      answered.add(token);
+      void decidePlan(absPath, token, "release").catch(() => {});
+    }
+    return;
+  }
   const had = planReviews.get(absPath);
   if (token) planReviews.set(absPath, token);
   else planReviews.delete(absPath);
@@ -256,7 +268,9 @@ function schedulePlanPoll(): void {
   }, PLAN_POLL_MS);
 }
 
-async function answerPlan(absPath: string, decision: PlanDecision): Promise<void> {
+// `save` is off when the tab is closing: the user has already chosen there
+// whether to keep unsaved edits.
+async function answerPlan(absPath: string, decision: PlanDecision, save = true): Promise<void> {
   const token = planReviews.get(absPath);
   const doc = state.docs.find((d) => d.absPath === absPath);
   if (!token || !doc || answering.has(absPath)) return;
@@ -269,8 +283,9 @@ async function answerPlan(absPath: string, decision: PlanDecision): Promise<void
   renderPlanBar();
   try {
     // Claude reads the plan from disk, so the user's edits have to be there.
-    if (decision !== "release" && isDirty(doc) && !(await saveDoc(doc.id))) return;
+    if (save && isDirty(doc) && !(await saveDoc(doc.id))) return;
     await decidePlan(absPath, token, decision);
+    answered.add(token);
     planReviews.delete(absPath);
     planText.delete(token);
     showToast(decisionToast(decision, comments));
@@ -304,7 +319,7 @@ function renderPlanBar(): void {
     b.onclick = () => void answerPlan(doc.absPath, decision);
     bar.appendChild(b);
   };
-  button("Answer in Claude", "Close this review and use Claude's own approval prompt", "release", "quiet");
+  button("Answer in Claude", "Save your edits and use Claude's own approval prompt. Comments stay in Glance", "release", "quiet");
   button("Send back", "Send your comments and edits, and ask Claude to revise the plan", "send_back", comments ? "primary" : "");
   button("Approve", "Save your edits and let Claude start", "approve", comments ? "" : "primary");
   document.getElementById("workspace")?.after(bar);
@@ -1392,7 +1407,7 @@ async function closeTab(id: string): Promise<void> {
     if (storePath) { void unwatchFile(storePath); annotationStorePaths.delete(doc.absPath); }
     annotationsLoaded.delete(doc.absPath);
     // Closing the plan would leave Claude waiting on something out of sight.
-    if (planReviews.has(doc.absPath)) void answerPlan(doc.absPath, "release");
+    if (planReviews.has(doc.absPath)) void answerPlan(doc.absPath, "release", false);
     planReviews.delete(doc.absPath);
     notListening.delete(doc.absPath);
     latestResolve.delete(doc.absPath);

@@ -1273,6 +1273,42 @@ fn claude_version(home: &Path) -> Option<[u32; 3]> {
     })
 }
 
+/// `settings` with the plan review entry registered, or without it. Claude Code
+/// turns its `/plan` sidebar off for any session that starts with a hook whose
+/// matcher names `ExitPlanMode`, whatever the hook does, so the entry is only
+/// there while plan review is on.
+fn with_plan_hook(settings: &str, skill_dir: &Path, on: bool) -> Result<String, String> {
+    let cmds = hook_commands(&skill_dir.join("plan-hook.sh"));
+    if on {
+        return merge_settings_hook_with(
+            settings,
+            CLAUDE_SETTINGS_FILE,
+            "PreToolUse",
+            Some("ExitPlanMode"),
+            &cmds[0],
+            &as_strs(&cmds[1..]),
+            &[("timeout", PLAN_HOOK_TIMEOUT)],
+        );
+    }
+    Ok(remove_settings_hook_for(settings, "PreToolUse", &as_strs(&cmds), CLAUDE_SETTINGS_FILE)?.unwrap_or_else(|| settings.to_string()))
+}
+
+/// Register or withdraw the plan review hook after its switch changes. Does
+/// nothing where setup hasn't installed the hook's script.
+pub fn sync_plan_hook(home: &Path, on: bool) -> Result<(), String> {
+    let skill_dir = home.join(".claude").join("skills").join("glance");
+    if !skill_dir.join("plan-hook.sh").is_file() {
+        return Ok(());
+    }
+    let path = home.join(".claude").join("settings.json");
+    let existing = read_existing(&path)?;
+    let next = with_plan_hook(&existing, &skill_dir, on)?;
+    if next == existing {
+        return Ok(());
+    }
+    atomic_write(&path, &next, None).map_err(|e| format!("Could not write {}: {e}", path.display()))
+}
+
 /// Add the Claude-only hooks to Claude's hooks install `plan`: the unsaved-edit
 /// guard (`guard-hook.sh`, a `PreToolUse` entry for `Write|Edit`), plan review
 /// (`plan-hook.sh`, a `PreToolUse` entry for `ExitPlanMode`), the wake
@@ -1285,6 +1321,7 @@ fn with_claude_guard(
     settings_path: &Path,
     bins: &Binaries,
     version: Option<[u32; 3]>,
+    plan_review: bool,
 ) -> Result<Plan, String> {
     let Plan::Write(mut writes) = plan else { return Ok(plan) };
     let guard_path = skill_dir.join("guard-hook.sh");
@@ -1302,16 +1339,7 @@ fn with_claude_guard(
         &as_strs(&guard_cmds[1..]),
     )?;
     let plan_path = skill_dir.join("plan-hook.sh");
-    let plan_cmds = hook_commands(&plan_path);
-    settings.contents = merge_settings_hook_with(
-        &settings.contents,
-        CLAUDE_SETTINGS_FILE,
-        "PreToolUse",
-        Some("ExitPlanMode"),
-        &plan_cmds[0],
-        &as_strs(&plan_cmds[1..]),
-        &[("timeout", PLAN_HOOK_TIMEOUT)],
-    )?;
+    settings.contents = with_plan_hook(&settings.contents, skill_dir, plan_review)?;
     let wait_path = skill_dir.join("wait-hook.sh");
     let wait_cmds = hook_commands(&wait_path);
     settings.contents = merge_settings_hook_with(
@@ -1402,7 +1430,8 @@ impl ClientAdapter for ClaudeAdapter {
         let skill_dir = home.join(".claude").join("skills").join("glance");
         let settings_path = home.join(".claude").join("settings.json");
         let plan = hooks_install_plan(&skill_dir, settings_path.clone(), CLAUDE_SETTINGS_FILE, "Write", bins)?;
-        with_claude_guard(plan, &skill_dir, &settings_path, bins, claude_version(home))
+        let plan_review = crate::wake::plan_review_enabled_in(&home.join(".glance"));
+        with_claude_guard(plan, &skill_dir, &settings_path, bins, claude_version(home), plan_review)
     }
 
     fn mcp_uninstall(&self, home: &Path) -> Result<Plan, String> {
@@ -2152,6 +2181,38 @@ mod tests {
         assert_eq!(pre[1]["matcher"], "ExitPlanMode");
         assert!(pre[1]["hooks"][0]["command"].as_str().unwrap().ends_with("plan-hook.sh"));
         assert_eq!(pre[1]["hooks"][0]["timeout"], 1800);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_plan_hook_is_registered_only_while_plan_review_is_on() {
+        let home = tmp_home("claude-plan-switch");
+        let settings = home.join(".claude").join("settings.json");
+        let matchers = || -> Vec<String> {
+            let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+            v["hooks"]["PreToolUse"].as_array().unwrap().iter().map(|e| e["matcher"].as_str().unwrap().to_string()).collect()
+        };
+        sync_plan_hook(&home, true).unwrap();
+        assert!(!settings.exists(), "nothing is installed yet, so the switch leaves settings.json alone");
+
+        let bins = Binaries { mcp_bin: "/bin/glance-mcp".to_string(), app_bin: "/bin/glance".to_string() };
+        assert!(run_step("c", "hook", ClaudeAdapter.open_hook(&home, &bins)).ok);
+        let installed = std::fs::read_to_string(&settings).unwrap();
+        assert_eq!(matchers(), ["Write|Edit", "ExitPlanMode"]);
+
+        sync_plan_hook(&home, false).unwrap();
+        assert_eq!(matchers(), ["Write|Edit"]);
+        crate::wake::set_plan_review_enabled_in(&home.join(".glance"), false).unwrap();
+        assert!(run_step("c", "hook", ClaudeAdapter.open_hook(&home, &bins)).ok);
+        assert_eq!(matchers(), ["Write|Edit"], "running setup again doesn't bring it back");
+
+        sync_plan_hook(&home, true).unwrap();
+        let v = |s: &str| serde_json::from_str::<serde_json::Value>(s).unwrap();
+        assert_eq!(v(&std::fs::read_to_string(&settings).unwrap()), v(&installed));
+
+        std::fs::write(&settings, "not json").unwrap();
+        assert!(sync_plan_hook(&home, false).is_err());
+        assert_eq!(std::fs::read_to_string(&settings).unwrap(), "not json");
         let _ = std::fs::remove_dir_all(&home);
     }
 

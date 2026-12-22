@@ -415,6 +415,11 @@ pub fn run() {
                 }
                 "plan_review" => {
                     let _ = wake::set_plan_review_enabled(!wake::plan_review_enabled());
+                    if let Some(home) = std::env::var_os("HOME") {
+                        if let Err(e) = setup::sync_plan_hook(std::path::Path::new(&home), wake::plan_review_enabled()) {
+                            eprintln!("glance: plan review hook not updated: {e}");
+                        }
+                    }
                     if let Some(item) = app.try_state::<PlanReviewItem>() {
                         let _ = item.0.set_checked(wake::plan_review_enabled());
                     }
