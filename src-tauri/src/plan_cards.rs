@@ -54,6 +54,7 @@ pub fn parse(plan: &str) -> Vec<PlanCard> {
     let mut section: Option<(&'static str, usize)> = None;
     let mut fence: Option<&str> = None;
     let mut top = 0;
+    let mut nested = usize::MAX;
     for (i, line) in plan.lines().enumerate() {
         let start = line.trim_start();
         if let Some(mark) = fence {
@@ -81,8 +82,11 @@ pub fn parse(plan: &str) -> Vec<PlanCard> {
         let Some((indent, text)) = item(line) else { continue };
         if indent <= top {
             top = indent;
+            nested = usize::MAX;
             cards.push(PlanCard { kind, text: text.to_string(), options: Vec::new(), line: i + 1 });
-        } else if kind == "decision" {
+        } else if kind == "decision" && indent <= nested {
+            // Anything deeper is detail on the option above it.
+            nested = indent;
             if let Some(card) = cards.last_mut() {
                 add_option(&mut card.options, text);
             }
@@ -100,12 +104,16 @@ pub fn parse(plan: &str) -> Vec<PlanCard> {
 }
 
 fn add_option(options: &mut Vec<String>, text: &str) {
-    let marked = text.to_ascii_lowercase().ends_with(RECOMMENDED);
-    let text = if marked { text[..text.len() - RECOMMENDED.len()].trim_end() } else { text };
+    let marked = text.to_ascii_lowercase().find(RECOMMENDED);
+    let text = match marked {
+        Some(at) => format!("{}{}", text[..at].trim_end(), &text[at + RECOMMENDED.len()..]),
+        None => text.to_string(),
+    };
+    let text = text.trim();
     if text.is_empty() || options.iter().any(|o| o == text) {
         return;
     }
-    options.insert(if marked { 0 } else { options.len() }, text.to_string());
+    options.insert(if marked.is_some() { 0 } else { options.len() }, text.to_string());
 }
 
 pub fn is_from_plan(a: &Annotation) -> bool {
@@ -115,12 +123,18 @@ pub fn is_from_plan(a: &Annotation) -> bool {
 /// Make the store's plan cards match `cards`. A card the plan no longer lists
 /// is resolved, which is how an answered decision clears after a revision. One
 /// still listed keeps its number, answer and thread, and one the user resolved
-/// stays resolved. The user's comments and Claude's other cards are left alone.
+/// stays resolved. The question is matched on the card's quote as well as its
+/// note, which the user can edit. The user's comments and Claude's other cards are left alone.
 pub fn sync(store: &mut AnnotationStore, cards: &[PlanCard], now: &str) {
-    let matches = |a: &Annotation, c: &PlanCard| a.kind.as_deref() == Some(c.kind) && a.note == c.text;
+    let matches = |a: &Annotation, c: &PlanCard| a.kind.as_deref() == Some(c.kind) && (a.quote == c.text || a.note == c.text);
     for a in store.annotations.iter_mut().filter(|a| is_from_plan(a) && a.status == "open") {
         match cards.iter().find(|c| matches(a, c)) {
             Some(c) => {
+                if a.quote != c.text {
+                    a.quote = c.text.clone();
+                    a.prefix.clear();
+                    a.suffix.clear();
+                }
                 a.options = c.options.clone();
                 a.line_hint = LineHint { start: c.line, end: c.line };
             }
@@ -169,7 +183,7 @@ pub fn sync(store: &mut AnnotationStore, cards: &[PlanCard], now: &str) {
 /// so one picked later would never reach it. A decision the user left open says
 /// which option Claude takes.
 pub fn close_decisions(store: &mut AnnotationStore, now: &str) {
-    for a in store.annotations.iter_mut().filter(|a| a.kind.as_deref() == Some("decision") && a.status == "open") {
+    for a in store.annotations.iter_mut().filter(|a| a.is_decision() && a.status == "open") {
         if a.is_undecided() {
             let pick = a.options.first().map(|o| format!(": {o}")).unwrap_or_default();
             a.replies.push(Reply {
@@ -211,6 +225,38 @@ mod tests {
     fn caps_cards_and_skips_repeats() {
         let many: String = (0..9).map(|i| format!("- r{}\n", i / 2)).collect();
         assert_eq!(parse(&format!("## Risks\n{many}{many}- six\n- seven\n")).len(), MAX_PER_KIND);
+    }
+
+    #[test]
+    fn finds_the_recommendation_wherever_it_is_marked_and_skips_detail_under_an_option() {
+        let options = |second: &str| parse(&format!("## Decisions for you\n- Which?\n  - JSON\n  - {second}\n")).remove(0).options;
+        assert_eq!(options("SQLite (recommended)"), ["SQLite", "JSON"]);
+        assert_eq!(options("SQLite (Recommended): faster"), ["SQLite: faster", "JSON"]);
+        assert_eq!(options("**SQLite (recommended)**"), ["**SQLite**", "JSON"]);
+
+        let nested = "## Decisions for you\n- Which?\n  - SQLite\n    - needs a migration\n    - one file\n  - JSON\n    - slow\n    - simple\n- Next?\n    - a\n    - b\n";
+        let cards = parse(nested);
+        assert_eq!(cards.iter().map(|c| c.options.clone()).collect::<Vec<_>>(), [["SQLite", "JSON"], ["a", "b"]]);
+    }
+
+    #[test]
+    fn a_question_the_user_reworded_keeps_its_card_and_answer() {
+        let mut store = AnnotationStore::default();
+        sync(&mut store, &parse(PLAN), "t1");
+        let asked = store.annotations[0].note.clone();
+        store.annotations[0].note = "Which store, really?".into();
+        store.annotations[0].replies.push(Reply { author: "user".into(), text: "SQLite".into(), created_at: "t".into() });
+
+        sync(&mut store, &parse(PLAN), "t2");
+        assert_eq!((store.annotations.len(), store.annotations[0].replies.len()), (3, 1));
+        assert_eq!(store.annotations[0].status, "open");
+
+        let mut reworded = parse(PLAN);
+        reworded[0].text = "Which store, really?".into();
+        sync(&mut store, &reworded, "t3");
+        assert_eq!((store.annotations.len(), store.annotations[0].status.as_str()), (3, "open"));
+        assert_eq!(store.annotations[0].quote, "Which store, really?");
+        assert_ne!(store.annotations[0].quote, asked);
     }
 
     #[test]

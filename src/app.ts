@@ -257,7 +257,7 @@ async function checkPlan(absPath: string): Promise<void> {
   const had = planReviews.get(absPath);
   if (token) planReviews.set(absPath, token);
   else planReviews.delete(absPath);
-  if (had !== (token ?? undefined)) renderPlanBar();
+  if (had !== (token ?? undefined)) render();
   if (had && !token && !answering.has(absPath)) showToast(`Claude stopped waiting on ${basename(absPath)}.`);
   schedulePlanPoll();
 }
@@ -343,6 +343,13 @@ function renderPlanBar(): void {
   button("Send back", "Send your comments and edits, and ask Claude to revise the plan", "send_back", wantsRevision ? "primary" : "");
   button("Approve", "Save your edits and let Claude start", "approve", wantsRevision ? "" : "primary");
   document.getElementById("workspace")?.after(bar);
+}
+
+// A plan's own decisions only reach Claude while a session waits on the plan.
+function unpickable(doc: Doc): Set<string> {
+  const ids = new Set(closedCards);
+  if (!planReviews.has(doc.absPath)) for (const a of doc.annotations) if (a.source === "plan") ids.add(a.id);
+  return ids;
 }
 
 // Land an optimistic comment change: on success reconcile with the merged
@@ -537,7 +544,7 @@ function renderRailFor(): void {
     },
   }, {
     pref: railPref,
-    closedCards,
+    closedCards: unpickable(doc),
     resolvedOpen,
     onTogglePref: () => {
       railPref = railPref === "collapsed" ? "open" : "collapsed";

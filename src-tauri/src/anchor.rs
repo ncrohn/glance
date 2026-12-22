@@ -51,9 +51,20 @@ impl Annotation {
         self.replies.last().map_or(&self.author, |r| &r.author)
     }
 
-    /// An open decision the user hasn't answered.
+    pub fn is_decision(&self) -> bool {
+        self.kind.as_deref() == Some("decision")
+    }
+
+    /// An open decision the user has said nothing on. One they answered stays
+    /// answered when Claude replies.
     pub fn is_undecided(&self) -> bool {
-        self.kind.as_deref() == Some("decision") && self.status == "open" && self.last_author() == "claude"
+        self.is_decision() && self.status == "open" && !self.replies.iter().any(|r| r.author == "user")
+    }
+
+    /// Whether the user's last word on this decision is one of its options.
+    pub fn is_picked(&self) -> bool {
+        let last = self.replies.iter().rev().find(|r| r.author == "user");
+        self.is_decision() && last.is_some_and(|r| self.options.contains(&r.text))
     }
 }
 

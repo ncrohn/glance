@@ -405,7 +405,7 @@ describe("unsaved edits on close and quit", () => {
     describe("with a decision to make", () => {
       const card = {
         id: "d", number: 1, quote: "Use Redis.", prefix: "", suffix: "", lineHint: { start: 1, end: 1 }, note: "Which store?",
-        status: "open", author: "claude", createdAt: "t", kind: "decision", options: ["Redis", "Postgres"],
+        status: "open", author: "claude", createdAt: "t", kind: "decision", options: ["Redis", "Postgres"], source: "plan",
       };
       const options = () => Array.from(document.querySelectorAll<HTMLButtonElement>(".note-option"));
       const bootWithCard = async () => {
@@ -421,6 +421,21 @@ describe("unsaved edits on close and quit", () => {
         env.annotations.set("/plan.md", [{ ...card, status: "resolved", resolvedBy: "claude", replies: [{ author: "claude", text: "Going with Redis", createdAt: "t" }] }] as never);
         await emit("annotations-changed", "/plan.md");
         expect(toast()).toContain("Plan approved.");
+      });
+
+      it("takes picks only while Claude is waiting on the plan", async () => {
+        const disabled = () => options().map((o) => o.disabled);
+        await bootWithCard();
+        expect(disabled()).toEqual([false, false]);
+        await answer("Answer in Claude");
+        expect(disabled()).toEqual([true, true]);
+        env.plans.set("/plan.md", "t2");
+        await emit("open-file", "/plan.md");
+        expect(disabled()).toEqual([false, false]);
+        env.plans.delete("/plan.md");
+        await emit("open-file", "/plan.md");
+        expect(toast()).toContain("Claude stopped waiting");
+        expect(disabled()).toEqual([true, true]);
       });
 
       it("an approval that reaches nobody leaves the card open", async () => {

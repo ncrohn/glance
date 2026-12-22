@@ -10,10 +10,11 @@ export interface PlanTally {
 }
 
 // What would go to Claude: open, and the user spoke last. A card Claude has
-// replied to is waiting on the user instead. Matches `plan_comments` in
+// replied to is waiting on the user instead, unless it is a decision they had
+// already answered. Matches `plan_comments` in
 // glance-mcp, which writes them out.
 export function planTally(annotations: Annotation[]): PlanTally {
-  const sending = annotations.filter((a) => a.status === "open" && lastAuthor(a) === "user");
+  const sending = annotations.filter((a) => a.status === "open" && (lastAuthor(a) === "user" || (a.kind === "decision" && !isUndecided(a))));
   return {
     toSend: sending.length,
     answers: sending.filter((a) => a.kind === "decision" && pickedOption(a) != null).length,

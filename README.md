@@ -97,7 +97,7 @@ When Claude Code finishes a plan and Glance is running, Glance comes to the fron
 - **Send back** saves your edits and gives Claude your comments. The revised plan comes back to the same tab.
 - **Answer in Claude** saves your edits and hands the plan to Claude's own approval prompt. Your comments stay in Glance, so Claude won't see them. Closing the tab also hands the plan back.
 
-Claude lists the choices it made and what could go wrong in two sections of the plan, `## Decisions for you` and `## Risks`. Glance pins them above your comments. Click an option to answer a decision, or reply in your own words. If you approve with a decision unanswered, Claude goes with its recommendation. Approving closes the decisions, and each unanswered one says which option Claude took.
+Claude lists the choices it made and what could go wrong in two sections of the plan, `## Decisions for you` and `## Risks`. Glance pins them above your comments. Click an option to answer a decision, or reply in your own words. If you approve with a decision unanswered, Claude goes with its recommendation. Approving closes the decisions, and each unanswered one says which option Claude took. You can only pick an option while Claude is waiting on the plan.
 
 Claude's own prompt also appears when Glance isn't running, when you quit it, or after 29 minutes without an answer. Turn this off with **Glance ▸ Review Claude's plans in Glance**.
 

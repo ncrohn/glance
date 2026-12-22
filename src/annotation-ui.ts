@@ -195,7 +195,7 @@ export interface RailOpts {
   onToggleResolved: () => void;
   /** The rail opened the Resolved section itself, to keep a reply being typed in view. */
   onRevealResolved: () => void;
-  /** Decisions whose options can't be picked now: their plan is being answered. */
+  /** Decisions whose options can't be picked now: Claude isn't waiting for an answer. */
   closedCards?: ReadonlySet<string>;
 }
 
@@ -352,6 +352,7 @@ export function renderRail(
           btn.setAttribute("aria-pressed", String(o.picked));
           if (o.recommended) btn.appendChild(el("span", "note-option-hint", "Recommended"));
           btn.disabled = m.done || !!opts.closedCards?.has(a.id);
+          if (btn.disabled && !m.done) btn.title = "Claude isn't waiting for an answer on this plan";
           btn.onclick = (ev) => { ev.stopPropagation(); if (!o.picked) handlers.onReply(a, o.text); };
           options.appendChild(btn);
         }

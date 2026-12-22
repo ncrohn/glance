@@ -563,14 +563,16 @@ fn run_guard() -> i32 {
     }
 }
 
-/// Whether a comment goes to Claude with the user's answer.
+/// Whether a comment goes to Claude with the user's answer. A decision they
+/// answered still does after Claude replies on it: the answer stands.
 fn sends(a: &Annotation) -> bool {
-    a.status == "open" && a.last_author() == "user"
+    a.status == "open" && (a.last_author() == "user" || (a.is_decision() && !a.is_undecided()))
 }
 
 /// The user's half of a plan review: the comments still waiting on Claude, as
 /// text for Claude. A comment counts while it is open and the user spoke last;
-/// one Claude has answered is the user's to reply to. `None` when there are none.
+/// one Claude has answered is the user's to reply to, unless it is a decision
+/// they had already answered. `None` when there are none.
 fn plan_comments(store: &AnnotationStore, text: &str) -> Option<(usize, String)> {
     let mut open: Vec<&Annotation> = store
         .annotations
@@ -631,11 +633,11 @@ fn plan_output(
             let mut context = Vec::new();
             if let Some((n, lines)) = comments {
                 let mut how = "Follow them as you carry out the plan.".to_string();
-                if store.annotations.iter().any(|a| sends(a) && a.kind.as_deref() != Some("decision")) {
+                if store.annotations.iter().any(|a| sends(a) && !a.is_decision()) {
                     how.push_str(&format!(" Call resolve_annotation(path: \"{path}\", id, note) on each comment once it is done."));
                 }
-                if store.annotations.iter().any(|a| sends(a) && a.kind.as_deref() == Some("decision")) {
-                    how.push_str(" Where the user answered a decision, their answer replaces what the plan says. Its card is already closed.");
+                if store.annotations.iter().any(|a| sends(a) && a.is_decision()) {
+                    how.push_str(" Where the user answered a decision, their answer replaces what the plan says. If they only asked about it, go with your recommendation. Its card is already closed.");
                 }
                 context.push(format!("The user approved the plan in Glance and left {} on it. {how}\n{lines}", count(n)));
             }
@@ -662,10 +664,16 @@ fn plan_output(
                 reason.push_str(&format!("\nThey also edited the plan file, so read {path} again before you change it, and keep their edits."));
             }
             reason.push_str("\nRevise the plan file, then submit the plan again.");
-            if store.annotations.iter().any(|a| sends(a) && glance_lib::plan_cards::is_from_plan(a)) {
+            let plan_card = |pred: fn(&Annotation) -> bool| store.annotations.iter().any(|a| sends(a) && glance_lib::plan_cards::is_from_plan(a) && pred(a));
+            if plan_card(Annotation::is_decision) {
                 reason.push_str(&format!(
                     " Work each answered decision into the plan and take it out of \"{}\"; its card clears when you submit.",
                     glance_lib::plan_cards::DECISIONS_HEADING
+                ));
+            }
+            if plan_card(|a| !a.is_picked()) {
+                reason.push_str(&format!(
+                    " If a reply on a decision or risk asks a question, answer it with reply_annotation(path: \"{path}\", id, text) and leave that item in the plan. If you worked a reply on a risk into the plan and the risk is still listed, say so with reply_annotation."
                 ));
             }
             if store.annotations.iter().any(|a| sends(a) && !glance_lib::plan_cards::is_from_plan(a)) {
@@ -831,6 +839,41 @@ mod tests {
         assert!(context.contains("without answering these, so go with your recommendation:\nDecision 2 (yours) [id q]: Which store? Go with: Redis"), "{context}");
         assert!(!context.contains("[id r]"), "{context}");
         assert!(!context.contains("resolve_annotation") && context.contains("already closed"), "{context}");
+    }
+
+    #[test]
+    fn a_pick_stands_after_claude_replies_and_questions_on_cards_get_answers() {
+        use glance_lib::plan::Decision;
+        let input = json!({ "plan": "Use Redis.\n", "planFilePath": "/p.md" });
+        let reply = |who: &str, text: &str| Reply { author: who.into(), text: text.into(), created_at: "t".into() };
+        let card = |kind: &str, replies: Vec<Reply>| {
+            let mut a = Annotation {
+                author: "claude".into(),
+                note: "Which store?".into(),
+                kind: Some(kind.into()),
+                options: if kind == "decision" { vec!["Redis".into(), "Postgres".into()] } else { vec![] },
+                replies,
+                number: 1,
+                ..ann("p", "Use Redis.", "open")
+            };
+            a.extra.insert("source".into(), "plan".into());
+            AnnotationStore { annotations: vec![a], ..Default::default() }
+        };
+        let run = |d: Decision, store: &AnnotationStore| plan_output(d, &input, "/p.md", "Use Redis.\n", store).unwrap()["hookSpecificOutput"].clone();
+
+        let mut picked = card("decision", vec![reply("user", "Postgres"), reply("claude", "Needs a new table. Still want it?")]);
+        let context = run(Decision::Approve, &picked)["additionalContext"].as_str().unwrap().to_string();
+        assert!(context.contains("User: Postgres\n  You: Needs a new table") && !context.contains("without answering"), "{context}");
+        glance_lib::plan_cards::close_decisions(&mut picked, "t");
+        assert_eq!((picked.annotations[0].status.as_str(), picked.annotations[0].replies.len()), ("resolved", 2));
+
+        let back = |store: &AnnotationStore| run(Decision::SendBack, store)["permissionDecisionReason"].as_str().unwrap().to_string();
+        let pick = back(&card("decision", vec![reply("user", "Postgres")]));
+        assert!(pick.contains("take it out of") && !pick.contains("asks a question"), "{pick}");
+        let risk = back(&card("risk", vec![reply("user", "how would we roll back?")]));
+        assert!(risk.contains("asks a question, answer it with reply_annotation") && !risk.contains("take it out of"), "{risk}");
+        let asked = back(&card("decision", vec![reply("user", "what does that cost?")]));
+        assert!(asked.contains("take it out of") && asked.contains("asks a question"), "{asked}");
     }
 
     #[test]
@@ -2346,7 +2389,7 @@ fn tool_error(message: &str) -> Value {
 /// What Claude is told about Glance at the start of every session. Only plan
 /// cards need saying up front: by the time a skill would load, the plan is in.
 /// `plan_cards` reads the two sections it asks for.
-const PLAN_CARD_INSTRUCTIONS: &str = "The user reviews your plans in Glance and often skims them, so Glance pins two sections of the plan file as cards. In plan mode, write them near the top of the plan, before you call ExitPlanMode. `## Decisions for you`: one bullet per choice you made that the user could reasonably make differently and that would change the work. The bullet is the question on one line, with 2 to 4 short nested bullets as the options, yours marked `(recommended)`; write the plan as if it were chosen. `## Risks`: one bullet per thing that could break, lose data or be hard to undo, on one line. At most 3 decisions and 2 risks, only real ones; leave a section out when it would be empty. When a plan comes back with a decision answered, update the plan to match and take that decision out of the section.";
+const PLAN_CARD_INSTRUCTIONS: &str = "The user reviews your plans in Glance and often skims them, so Glance pins two sections of the plan file as cards. In plan mode, write them near the top of the plan, before you call ExitPlanMode. `## Decisions for you`: one bullet per choice you made that the user could reasonably make differently and that would change the work. The bullet is the question on one line, with 2 to 4 short nested bullets as the options, yours first and ending in `(recommended)`; write the plan as if it were chosen. `## Risks`: one bullet per thing that could break, lose data or be hard to undo, on one line. At most 3 decisions and 2 risks, only real ones; leave a section out when it would be empty. When a plan comes back with a decision answered, update the plan to match and take that decision out of the section.";
 
 fn initialize_result(plan_review: bool) -> Value {
     let mut out = json!({

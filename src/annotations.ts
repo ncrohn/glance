@@ -29,6 +29,8 @@ export interface Annotation {
   // recommended one first; the user answers with a reply.
   kind?: "decision" | "risk";
   options?: string[];
+  // "plan" on a card read from a plan's own text.
+  source?: string;
 }
 
 /** Who the thread is waiting to hear from is the other one. */
@@ -44,8 +46,10 @@ export function pickedOption(a: Annotation): string | null {
   return last != null && (a.options ?? []).includes(last) ? last : null;
 }
 
+/** An open decision the user has said nothing on. One they answered stays
+ *  answered when Claude replies. */
 export function isUndecided(a: Annotation): boolean {
-  return a.kind === "decision" && a.status === "open" && lastAuthor(a) === "claude";
+  return a.kind === "decision" && a.status === "open" && !(a.replies ?? []).some((r) => r.author === "user");
 }
 
 export interface Reply {
