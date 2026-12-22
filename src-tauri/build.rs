@@ -10,6 +10,8 @@ const COMMANDS: &[&str] = &[
     "set_doc_unsaved",
     "release_doc_owner",
     "wake_status",
+    "plan_review",
+    "decide_plan",
     "watch_file",
     "unwatch_file",
     "watch_annotations",

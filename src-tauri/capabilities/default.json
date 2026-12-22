@@ -19,6 +19,8 @@
     "allow-set-doc-unsaved",
     "allow-release-doc-owner",
     "allow-wake-status",
+    "allow-plan-review",
+    "allow-decide-plan",
     "allow-watch-file",
     "allow-unwatch-file",
     "allow-watch-annotations",

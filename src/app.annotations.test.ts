@@ -37,7 +37,7 @@ vi.mock("./ipc", () => ({
   appVersion: async () => "0.0.0-test",
   openExternal: async () => {}, openFileExternal: async () => {},
   localFileUrl: (p: string) => p, resolveWikilink: async () => null,
-  setShowInFinderEnabled: async () => {}, setDocUnsaved: async () => {}, wakeStatus: async (p: string) => { env.wakeAsked.push(p); return env.wake; }, releaseDocOwner: async () => {}, revealInFinder: async () => {},
+  setShowInFinderEnabled: async () => {}, setDocUnsaved: async () => {}, wakeStatus: async (p: string) => { env.wakeAsked.push(p); return env.wake; }, planReview: async () => null, decidePlan: async () => {}, releaseDocOwner: async () => {}, revealInFinder: async () => {},
   readFile: async (p: string) => {
     if (!env.fs.has(p)) throw new Error("No such file or directory (os error 2)");
     return env.fs.get(p)!;

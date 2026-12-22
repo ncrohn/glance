@@ -43,6 +43,8 @@ import { relayoutGutterMarkers } from "./annotation-ui";
 import { mountBlockEditor, mountEditor, type BlockEditorHandle, type EditorHandle } from "./editor";
 import { appendTarget, caretInSource, fenceBody, sliceLines, spliceLines, splicedCount, trimBlankTail } from "./block-edit";
 import { decideReload } from "./reload";
+import { commentsForClaude, decisionToast, planBarText, type PlanDecision } from "./plan-review";
+import { decidePlan, planReview } from "./ipc";
 import { parentDir, tabMenuEntries, tabsToClose, type TabMenuAction } from "./tab-menu";
 import { restoreTarget, lineAtOffset, offsetForLine, type LineBlock } from "./scroll-restore";
 import { isTabVisible, mergeReveal, revealDecision, revealScrollLeft, type PendingReveal, type StripView, type TabSpan } from "./tab-strip";
@@ -218,6 +220,94 @@ function checkWake(absPath: string): void {
     else notListening.delete(absPath);
     if (was !== notListening.has(absPath)) render();
   }, () => {});
+}
+
+// absPath → token of the Claude session holding that plan until the user answers.
+const planReviews = new Map<string, string>();
+// token → the plan's text when its review began, to tell whether it was edited.
+const planText = new Map<string, string>();
+const PLAN_POLL_MS = 1000;
+let planPoll: ReturnType<typeof setTimeout> | null = null;
+// Plans with an answer on its way, so a second click can't send another.
+const answering = new Set<string>();
+
+// Whether a session is waiting on this doc. Asked on every open, including one
+// that lands on a tab already here: a revised plan comes back under its old path.
+async function checkPlan(absPath: string): Promise<void> {
+  const token = await planReview(absPath).catch(() => null);
+  if (!state.docs.some((d) => d.absPath === absPath)) return;
+  const had = planReviews.get(absPath);
+  if (token) planReviews.set(absPath, token);
+  else planReviews.delete(absPath);
+  if (had !== (token ?? undefined)) renderPlanBar();
+  if (had && !token && !answering.has(absPath)) showToast(`Claude stopped waiting on ${basename(absPath)}.`);
+  schedulePlanPoll();
+}
+
+// The session can stop waiting on its own (Esc, a time limit), and nothing
+// announces it, so ask while any plan is waiting.
+function schedulePlanPoll(): void {
+  if (planPoll || !planReviews.size) return;
+  planPoll = setTimeout(() => {
+    void Promise.all([...planReviews.keys()].map(checkPlan)).finally(() => {
+      planPoll = null;
+      schedulePlanPoll();
+    });
+  }, PLAN_POLL_MS);
+}
+
+async function answerPlan(absPath: string, decision: PlanDecision): Promise<void> {
+  const token = planReviews.get(absPath);
+  const doc = state.docs.find((d) => d.absPath === absPath);
+  if (!token || !doc || answering.has(absPath)) return;
+  const comments = commentsForClaude(doc.annotations);
+  if (decision === "send_back" && !comments && !isDirty(doc) && toLf(doc.diskContent) === planText.get(token)) {
+    showToast("Comment on the plan or edit it first, so Claude knows what to change.");
+    return;
+  }
+  answering.add(absPath);
+  renderPlanBar();
+  try {
+    // Claude reads the plan from disk, so the user's edits have to be there.
+    if (decision !== "release" && isDirty(doc) && !(await saveDoc(doc.id))) return;
+    await decidePlan(absPath, token, decision);
+    planReviews.delete(absPath);
+    planText.delete(token);
+    showToast(decisionToast(decision, comments));
+  } catch (err) {
+    showToast(`Your answer didn't reach Claude. ${err}`, { ms: ERROR_TOAST_MS });
+  } finally {
+    answering.delete(absPath);
+    renderPlanBar();
+  }
+}
+
+function renderPlanBar(): void {
+  document.getElementById("plan-bar")?.remove();
+  const doc = getActive(state);
+  const token = doc && planReviews.get(doc.absPath);
+  document.body.classList.toggle("plan-waiting", !!token);
+  if (!doc || !token) return;
+  if (!planText.has(token)) planText.set(token, toLf(doc.diskContent));
+  const comments = commentsForClaude(doc.annotations);
+  const bar = el("div", "plan-bar");
+  bar.id = "plan-bar";
+  bar.setAttribute("role", "region");
+  bar.setAttribute("aria-label", "Plan review");
+  const text = el("span", "plan-bar-text", planBarText(comments));
+  text.setAttribute("role", "status");
+  bar.appendChild(text);
+  const button = (label: string, title: string, decision: PlanDecision, cls = "") => {
+    const b = el("button", `plan-btn ${cls}`.trim(), label);
+    b.title = title;
+    b.disabled = answering.has(doc.absPath);
+    b.onclick = () => void answerPlan(doc.absPath, decision);
+    bar.appendChild(b);
+  };
+  button("Answer in Claude", "Close this review and use Claude's own approval prompt", "release", "quiet");
+  button("Send back", "Send your comments and edits, and ask Claude to revise the plan", "send_back", comments ? "primary" : "");
+  button("Approve", "Save your edits and let Claude start", "approve", comments ? "" : "primary");
+  document.getElementById("workspace")?.after(bar);
 }
 
 // Land an optimistic comment change: on success reconcile with the merged
@@ -1079,6 +1169,7 @@ export function render(): void {
   if (content && lastRenderedId) scrollPositions.set(lastRenderedId, content.scrollTop);
   renderTabBar();
   renderActions();
+  renderPlanBar();
   renderContent();
   renderRailFor();
   const active = getActive(state);
@@ -1300,6 +1391,9 @@ async function closeTab(id: string): Promise<void> {
     const storePath = annotationStorePaths.get(doc.absPath);
     if (storePath) { void unwatchFile(storePath); annotationStorePaths.delete(doc.absPath); }
     annotationsLoaded.delete(doc.absPath);
+    // Closing the plan would leave Claude waiting on something out of sight.
+    if (planReviews.has(doc.absPath)) void answerPlan(doc.absPath, "release");
+    planReviews.delete(doc.absPath);
     notListening.delete(doc.absPath);
     latestResolve.delete(doc.absPath);
     resolvedText.delete(doc.absPath);
@@ -1450,10 +1544,11 @@ function forgetRecent(path: string): void {
 export async function openPath(requested: string, opts: { byHand?: boolean } = {}): Promise<void> {
   const absPath = await canonical(requested);
   const already = state.docs.find((d) => d.absPath === absPath);
-  if (already) { state = setActive(state, already.id); render(); return; }
+  if (already) { state = setActive(state, already.id); render(); void checkPlan(absPath); return; }
   const contents = await readFile(absPath);
   if (opts.byHand) void releaseDocOwner(absPath).catch(() => {});
   state = openDoc(state, absPath, contents);
+  void checkPlan(absPath);
   // The tab can be closed while any of the awaits below is pending. closeTab
   // can only release watchers that exist by then, so each step checks and
   // releases its own.

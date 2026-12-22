@@ -12,7 +12,8 @@
 //! - `waiters/<session>`: `<token> <pid>` of the waiter the `Stop` hook started
 //!   (`glance-mcp --wait`), `busy` while a turn runs, or `idle` once a turn
 //!   ended without a `Stop` (interrupted, API error, session closed).
-//! - `settings.json`: `{"wakeClaude": bool}`, absent meaning on.
+//! - `settings.json`: `{"wakeClaude": bool, "planReview": bool}`, absent
+//!   meaning on.
 //!
 //! Every write here is best effort: callers ignore errors, so a failure never
 //! fails the save or comment that triggered it.
@@ -141,26 +142,46 @@ pub fn pid_alive(pid: u32) -> bool {
     found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// `~/.glance/settings.json` `wakeClaude`. Absent, unreadable or not a bool
+const WAKE_CLAUDE: &str = "wakeClaude";
+const PLAN_REVIEW: &str = "planReview";
+
+/// A switch in `~/.glance/settings.json`. Absent, unreadable or not a bool
 /// means on.
-pub fn wake_enabled_in(base: &Path) -> bool {
+fn setting_in(base: &Path, key: &str) -> bool {
     std::fs::read_to_string(base.join("settings.json"))
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| v.get("wakeClaude")?.as_bool())
+        .and_then(|v| v.get(key)?.as_bool())
         .unwrap_or(true)
 }
 
-/// Set `wakeClaude`, keeping any other keys. A file that isn't a JSON object
-/// is replaced.
+pub fn wake_enabled_in(base: &Path) -> bool {
+    setting_in(base, WAKE_CLAUDE)
+}
+
+/// Whether Claude's plans are held for review in Glance.
+pub fn plan_review_enabled_in(base: &Path) -> bool {
+    setting_in(base, PLAN_REVIEW)
+}
+
 pub fn set_wake_enabled_in(base: &Path, on: bool) -> Result<(), String> {
+    set_setting_in(base, WAKE_CLAUDE, on)
+}
+
+pub fn set_plan_review_enabled_in(base: &Path, on: bool) -> Result<(), String> {
+    set_setting_in(base, PLAN_REVIEW, on)
+}
+
+/// Set one switch, keeping any other keys. A file that isn't a JSON object is
+/// replaced.
+fn set_setting_in(base: &Path, key: &str, on: bool) -> Result<(), String> {
     let path = base.join("settings.json");
     let mut v = std::fs::read_to_string(&path)
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .filter(|v| v.is_object())
         .unwrap_or_else(|| serde_json::json!({}));
-    v["wakeClaude"] = on.into();
+    v[key] = on.into();
     write_atomic(&path, format!("{}\n", serde_json::to_string_pretty(&v).unwrap()).as_bytes())
 }
 
@@ -391,6 +412,14 @@ pub fn set_wake_enabled(on: bool) -> Result<(), String> {
     with_base(|b| set_wake_enabled_in(b, on))
 }
 
+pub fn plan_review_enabled() -> bool {
+    glance_dir().is_none_or(|b| plan_review_enabled_in(&b))
+}
+
+pub fn set_plan_review_enabled(on: bool) -> Result<(), String> {
+    with_base(|b| set_plan_review_enabled_in(b, on))
+}
+
 pub fn wake_status(doc: &str) -> WakeStatus {
     match glance_dir() {
         Some(b) => wake_status_in(&b, doc, pid_alive),
@@ -401,6 +430,18 @@ pub fn wake_status(doc: &str) -> WakeStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_two_switches_default_on_and_do_not_disturb_each_other() {
+        let base = scratch("switches");
+        assert!(wake_enabled_in(&base) && plan_review_enabled_in(&base));
+        set_plan_review_enabled_in(&base, false).unwrap();
+        assert!(wake_enabled_in(&base) && !plan_review_enabled_in(&base));
+        set_wake_enabled_in(&base, false).unwrap();
+        set_plan_review_enabled_in(&base, true).unwrap();
+        assert!(!wake_enabled_in(&base) && plan_review_enabled_in(&base));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("glance-wake-{name}-{}", std::process::id()));

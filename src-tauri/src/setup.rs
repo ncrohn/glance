@@ -496,6 +496,24 @@ exit 0
     TEMPLATE.replace("__MCP_BIN__", &sh_quote(mcp_bin))
 }
 
+/// The plan review hook script (Claude Code only). It `exec`s `glance-mcp
+/// --plan`, which prints the user's answer, so the hook Claude Code can stop is
+/// the process Glance checks for. A missing binary exits 0 with no output,
+/// which leaves Claude Code's own approval prompt.
+pub fn plan_hook_script(mcp_bin: &str) -> String {
+    const TEMPLATE: &str = r#"#!/bin/sh
+# Glance plan review (PreToolUse, ExitPlanMode). Opens the plan in Glance and
+# waits for the user to approve it or send it back with comments. stdin (the
+# hook event JSON) is passed straight through to glance-mcp. Prints nothing when
+# Glance isn't running or gives no answer, so Claude Code asks as usual.
+if [ -x __MCP_BIN__ ]; then
+  exec __MCP_BIN__ --plan 2>/dev/null
+fi
+exit 0
+"#;
+    TEMPLATE.replace("__MCP_BIN__", &sh_quote(mcp_bin))
+}
+
 /// The hook script for turns that end without a `Stop` (Claude Code only). Runs
 /// `glance-mcp --idle` with the hook event JSON on stdin, so Glance stops
 /// showing the session as listening. Always exits 0.
@@ -1055,8 +1073,8 @@ fn guidance_uninstall_plan(path: PathBuf) -> Result<Plan, String> {
 }
 
 /// The files Glance writes into a client's skill dir.
-const SKILL_FILES: [&str; 6] =
-    ["SKILL.md", "open-md-hook.sh", "pending-hook.sh", "guard-hook.sh", "wait-hook.sh", "idle-hook.sh"];
+const SKILL_FILES: [&str; 7] =
+    ["SKILL.md", "open-md-hook.sh", "pending-hook.sh", "guard-hook.sh", "wait-hook.sh", "idle-hook.sh", "plan-hook.sh"];
 /// Records the SHA-1 of each file Glance wrote into the skill dir, so remove
 /// deletes only those files, and only while they are unchanged.
 const SKILL_MANIFEST: &str = ".glance-manifest.json";
@@ -1108,6 +1126,7 @@ fn legacy_skill_file(name: &str, contents: &str) -> bool {
         "pending-hook.sh" => contents.starts_with("#!/bin/sh\n# Glance pending-comments hook (UserPromptSubmit)."),
         "guard-hook.sh" => contents.starts_with("#!/bin/sh\n# Glance unsaved-edit guard (PreToolUse)."),
         "wait-hook.sh" => contents.starts_with("#!/bin/sh\n# Glance wake waiter (Stop, asyncRewake)."),
+        "plan-hook.sh" => contents.starts_with("#!/bin/sh\n# Glance plan review (PreToolUse, ExitPlanMode)."),
         "idle-hook.sh" => contents.starts_with("#!/bin/sh\n# Glance turn-end hook (Interrupt, StopFailure, SessionEnd)."),
         _ => false,
     }
@@ -1232,6 +1251,9 @@ const CLAUDE_SETTINGS_FILE: &str = "~/.claude/settings.json";
 /// 1,800 s idle disconnect, and 30 s over the waiter's own 1,740 s limit.
 const WAIT_HOOK_TIMEOUT: &str = "1770";
 
+/// The plan review hook's `timeout`, in seconds: 30 s over the hook's own limit.
+const PLAN_HOOK_TIMEOUT: &str = "1800";
+
 /// The events that end a turn without a `Stop`, each with the Claude Code version
 /// that added it. Before 2.1.101 Claude Code ignored all of settings.json over one
 /// event name it didn't know, so an event is only registered when the installed
@@ -1252,7 +1274,8 @@ fn claude_version(home: &Path) -> Option<[u32; 3]> {
 }
 
 /// Add the Claude-only hooks to Claude's hooks install `plan`: the unsaved-edit
-/// guard (`guard-hook.sh`, a `PreToolUse` entry for `Write|Edit`), the wake
+/// guard (`guard-hook.sh`, a `PreToolUse` entry for `Write|Edit`), plan review
+/// (`plan-hook.sh`, a `PreToolUse` entry for `ExitPlanMode`), the wake
 /// waiter (`wait-hook.sh`, a `Stop` entry with `asyncRewake`) and the turn-end
 /// hook (`idle-hook.sh`, under each of [`IDLE_EVENTS`] that `version` has), all scripts in the
 /// skill manifest. Codex keeps the shared plan as is.
@@ -1277,6 +1300,17 @@ fn with_claude_guard(
         Some("Write|Edit"),
         &guard_cmds[0],
         &as_strs(&guard_cmds[1..]),
+    )?;
+    let plan_path = skill_dir.join("plan-hook.sh");
+    let plan_cmds = hook_commands(&plan_path);
+    settings.contents = merge_settings_hook_with(
+        &settings.contents,
+        CLAUDE_SETTINGS_FILE,
+        "PreToolUse",
+        Some("ExitPlanMode"),
+        &plan_cmds[0],
+        &as_strs(&plan_cmds[1..]),
+        &[("timeout", PLAN_HOOK_TIMEOUT)],
     )?;
     let wait_path = skill_dir.join("wait-hook.sh");
     let wait_cmds = hook_commands(&wait_path);
@@ -1303,6 +1337,7 @@ fn with_claude_guard(
     }
     let idle = FileWrite { path: idle_path, contents: idle_hook_script(&bins.mcp_bin), executable: true };
     let guard = FileWrite { path: guard_path, contents: guard_hook_script(&bins.mcp_bin), executable: true };
+    let review = FileWrite { path: plan_path, contents: plan_hook_script(&bins.mcp_bin), executable: true };
     let wait = FileWrite { path: wait_path, contents: wait_hook_script(&bins.mcp_bin), executable: true };
     let manifest_path = skill_dir.join(SKILL_MANIFEST);
     writes.retain(|w| w.path != manifest_path);
@@ -1311,10 +1346,12 @@ fn with_claude_guard(
         ours.push(&guard);
         ours.push(&wait);
         ours.push(&idle);
+        ours.push(&review);
         manifest_write(skill_dir, &ours)
     };
     let at = writes.iter().position(|w| w.path == settings_path).unwrap_or(writes.len());
     writes.insert(at, manifest);
+    writes.insert(at, review);
     writes.insert(at, idle);
     writes.insert(at, wait);
     writes.insert(at, guard);
@@ -1401,6 +1438,9 @@ impl ClientAdapter for ClaudeAdapter {
         let wait_cmds = hook_commands(&skill_dir.join("wait-hook.sh"));
         let after_wait = remove_settings_hook_for(&base, "Stop", &as_strs(&wait_cmds), CLAUDE_SETTINGS_FILE)?;
         let mut next = after_wait.or(after_guard).or(shared);
+        let plan_cmds = hook_commands(&skill_dir.join("plan-hook.sh"));
+        let after_plan = remove_settings_hook_for(next.as_ref().unwrap_or(&base), "PreToolUse", &as_strs(&plan_cmds), CLAUDE_SETTINGS_FILE)?;
+        next = after_plan.or(next);
         let idle_cmds = hook_commands(&skill_dir.join("idle-hook.sh"));
         for (event, _) in IDLE_EVENTS {
             let after = remove_settings_hook_for(next.as_ref().unwrap_or(&base), event, &as_strs(&idle_cmds), CLAUDE_SETTINGS_FILE)?;
@@ -2074,7 +2114,10 @@ mod tests {
             app_bin: "/Applications/Glance.app/Contents/MacOS/glance".to_string(),
         };
         let writes = plan_writes(ClaudeAdapter.open_hook(&home, &bins).unwrap());
-        assert_eq!(writes.len(), 7);
+        assert_eq!(writes.len(), 8);
+        let plan = writes.iter().find(|w| w.path.ends_with("plan-hook.sh")).expect("plan-hook.sh write");
+        assert!(plan.executable);
+        assert!(plan.contents.contains("exec '/Applications/Glance.app/Contents/MacOS/glance-mcp' --plan"));
         let idle = writes.iter().find(|w| w.path.ends_with("idle-hook.sh")).expect("idle-hook.sh write");
         assert!(idle.executable);
         assert!(idle.contents.contains("'/Applications/Glance.app/Contents/MacOS/glance-mcp' --idle"));
@@ -2086,7 +2129,7 @@ mod tests {
         assert!(guard.contents.contains("'/Applications/Glance.app/Contents/MacOS/glance-mcp' --guard"));
         let manifest = writes.iter().find(|w| w.path.ends_with(SKILL_MANIFEST)).expect("a manifest write");
         let files: serde_json::Value = serde_json::from_str(&manifest.contents).unwrap();
-        for name in ["open-md-hook.sh", "pending-hook.sh", "guard-hook.sh", "wait-hook.sh", "idle-hook.sh"] {
+        for name in ["open-md-hook.sh", "pending-hook.sh", "guard-hook.sh", "wait-hook.sh", "idle-hook.sh", "plan-hook.sh"] {
             assert!(files["files"][name].is_string(), "{name} in manifest");
         }
         let open = writes.iter().find(|w| w.path.ends_with("open-md-hook.sh")).expect("open-md-hook.sh write");
@@ -2103,9 +2146,12 @@ mod tests {
         assert!(ups.get("matcher").is_none(), "UserPromptSubmit entries carry no matcher");
         assert!(ups["hooks"][0]["command"].as_str().unwrap().ends_with("pending-hook.sh"));
         let pre = v["hooks"]["PreToolUse"].as_array().expect("a PreToolUse list");
-        assert_eq!(pre.len(), 1);
+        assert_eq!(pre.len(), 2);
         assert_eq!(pre[0]["matcher"], "Write|Edit");
         assert!(pre[0]["hooks"][0]["command"].as_str().unwrap().ends_with("guard-hook.sh"));
+        assert_eq!(pre[1]["matcher"], "ExitPlanMode");
+        assert!(pre[1]["hooks"][0]["command"].as_str().unwrap().ends_with("plan-hook.sh"));
+        assert_eq!(pre[1]["hooks"][0]["timeout"], 1800);
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -2127,9 +2173,10 @@ mod tests {
         }
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&settings_path).unwrap()).unwrap();
         let pre = v["hooks"]["PreToolUse"].as_array().unwrap();
-        assert_eq!(pre.len(), 2, "the user's entry and exactly one of ours");
+        assert_eq!(pre.len(), 3, "the user's entry and exactly one each of the guard and plan review");
         assert_eq!(pre[0]["hooks"][0]["command"], "/mine.sh");
         assert_eq!(pre[1]["matcher"], "Write|Edit");
+        assert_eq!(pre[2]["matcher"], "ExitPlanMode");
         let skill_dir = home.join(".claude").join("skills").join("glance");
         assert!(skill_dir.join("guard-hook.sh").exists());
 
