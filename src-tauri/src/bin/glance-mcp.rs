@@ -2,7 +2,7 @@
 // anchored annotations on a markdown file: read, reply, resolve (with a note),
 // and add its own pointers.
 
-use glance_lib::anchor::{resolve_anchor, Annotation, LineHint, Reply};
+use glance_lib::anchor::{resolve_anchor, Annotation, LineHint, Reply, Resolution};
 use glance_lib::annotations::{
     adopt_alias_store, apply_reply, has_annotations, mutate_store_with_key, now_iso8601, push_annotation, read_store_with_key,
     store_dir, unique_id, AnnotationStore,
@@ -104,7 +104,8 @@ fn detail_of(a: &Annotation, text: &str) -> AnnotationDetail {
 /// Filtering happens on the resolved view so that `orphaned` (a live anchor
 /// state, not a stored status) is meaningful:
 ///   "all"      → every annotation
-///   "open"     → status == "open" AND anchor != "orphaned"
+///   "open"     → status == "open" AND anchor != "orphaned", without the
+///                reasons for changes nobody has answered
 ///   "resolved" → status == "resolved"
 ///   "orphaned" → anchor == "orphaned" (quote absent from current text)
 fn build_views(store: &AnnotationStore, text: &str, status_filter: Option<&str>) -> Vec<AnnotationView> {
@@ -112,6 +113,7 @@ fn build_views(store: &AnnotationStore, text: &str, status_filter: Option<&str>)
     let mut views: Vec<AnnotationView> = store
         .annotations
         .iter()
+        .filter(|a| filter != "open" || !a.is_unanswered_reason())
         .map(|a| view_of(a, text))
         .filter(|v| match filter {
             "all" => true,
@@ -189,13 +191,48 @@ fn claude_annotation(path: &str, quote: &str, note: &str, prefix: &str, suffix: 
     }
 }
 
+/// Point a new Claude annotation at where its quote sits in `text`, or refuse
+/// it when the quote isn't there.
+fn anchor_new(a: &mut Annotation, text: &str, has_hint: bool) -> Result<(), String> {
+    let r = resolve_anchor(text, a);
+    // A missing quote resolves to "drifted" when the line hint is in
+    // range and "orphaned" otherwise; neither means the text is there.
+    if r.anchor == "orphaned" || r.anchor == "drifted" {
+        return Err("quote not found in file; pass the exact text".to_string());
+    }
+    if let (false, Some(start), Some(end)) = (has_hint, r.start_line, r.end_line) {
+        a.line_hint = LineHint { start, end };
+    }
+    Ok(())
+}
+
+/// Store a Claude annotation. A new reason takes the place of an unanswered one
+/// on the same text, and of those whose text has since been rewritten.
+fn push_claude(store: &mut AnnotationStore, mut a: Annotation, text: &str) -> Annotation {
+    if a.is_unanswered_reason() {
+        let line = resolve_anchor(text, &a).start_line;
+        store.annotations.retain(|b| {
+            if b.status != "open" || !b.is_unanswered_reason() {
+                return true;
+            }
+            let at = resolve_anchor(text, b);
+            !(matches!(at.anchor.as_str(), "drifted" | "orphaned") || b.quote == a.quote && at.start_line == line)
+        });
+    }
+    while store.annotations.iter().any(|b| b.id == a.id) {
+        a.id = unique_id(&a.id);
+    }
+    push_annotation(store, a);
+    store.annotations.last().cloned().unwrap()
+}
+
 /// `add_annotation`'s optional `kind` and `options`. A decision needs two to
 /// four different options, since the user answers by picking one; nothing else
 /// takes any.
 fn card_args(args: &Value) -> Result<(Option<String>, Vec<String>), String> {
     let kind = str_arg(args, "kind")?;
-    if kind.is_some_and(|k| k != "decision" && k != "risk") {
-        return Err("'kind' must be \"decision\" or \"risk\"".to_string());
+    if kind.is_some_and(|k| k != "decision" && k != "risk" && k != "change") {
+        return Err("'kind' must be \"decision\", \"risk\" or \"change\"".to_string());
     }
     let mut options: Vec<String> = Vec::new();
     match args.get("options") {
@@ -934,7 +971,8 @@ mod tests {
         for h in [glance_lib::plan_cards::DECISIONS_HEADING, glance_lib::plan_cards::RISKS_HEADING] {
             assert!(PLAN_CARD_INSTRUCTIONS.contains(&format!("`## {h}`")));
         }
-        assert!(initialize_result(false, false).get("instructions").is_none());
+        let neither = initialize_result(false, false)["instructions"].as_str().unwrap().to_string();
+        assert!(neither.contains("`changed`") && !neither.contains("ExitPlanMode") && !neither.contains("debrief"));
         let only_debriefs = initialize_result(false, true)["instructions"].as_str().unwrap().to_string();
         assert!(only_debriefs.contains("`debrief`") && !only_debriefs.contains("ExitPlanMode"));
         let both = initialize_result(true, true)["instructions"].as_str().unwrap().len();
@@ -1587,6 +1625,88 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn reasons_for_changes_ask_nothing_until_the_user_answers() {
+        let home = std::env::temp_dir().join("glance-test-mcp-reasons");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        let doc = home.join("d.md");
+        std::fs::write(&doc, "Cap at 10.\n\nRetry twice.\n\nShip it.\n").unwrap();
+        let doc = doc.to_string_lossy().into_owned();
+        mutate_store(&doc, |s| push_annotation(s, ann("c1", "Cap at 20.", "open"))).unwrap();
+        let open = || tool_json(&call_in(&home, "list_annotations", &json!({ "path": doc })).unwrap()).as_array().unwrap().len();
+        let reasons = || read_store(&doc).unwrap().annotations.into_iter().filter(|a| a.kind.as_deref() == Some("change")).collect::<Vec<_>>();
+
+        // A quote that isn't there, or no note, leaves the comment open.
+        for (args, want) in [(json!({ "note": "n", "changed": "Cap at 30." }), "nothing was resolved"), (json!({ "changed": "Cap at 10." }), "needs a 'note'")] {
+            let mut args = args;
+            args["path"] = doc.clone().into();
+            args["id"] = "c1".into();
+            assert!(call_in(&home, "resolve_annotation", &args).unwrap_err().contains(want));
+            assert_eq!(read_store(&doc).unwrap().annotations[0].status, "open");
+        }
+        assert!(reasons().is_empty());
+
+        call_in(&home, "resolve_annotation", &json!({ "path": doc, "id": "c1", "note": "Halved it.", "changed": "Cap at 10." })).unwrap();
+        assert_eq!(read_store(&doc).unwrap().annotations[0].status, "resolved");
+        let r = reasons();
+        assert_eq!((r.len(), r[0].note.as_str(), r[0].extra["answers"].as_str(), r[0].line_hint.start), (1, "Halved it.", Some("c1"), 1));
+        call_in(&home, "resolve_annotation", &json!({ "path": doc, "id": "c1", "note": "Again.", "changed": "Cap at 10." })).unwrap();
+        assert_eq!(reasons().len(), 1, "an already resolved comment adds no second reason");
+
+        call_in(&home, "add_annotation", &json!({ "path": doc, "quote": "Retry twice.", "note": "The API drops one in ten.", "kind": "change" })).unwrap();
+        assert_eq!((reasons().len(), open()), (2, 0));
+        let store = read_store(&doc).unwrap();
+        assert!(pending_lines(&home, vec![(home.clone(), store.clone())], |_| Some("Cap at 10. Retry twice.".into())).is_empty());
+        assert!(plan_comments(&store, "Cap at 10. Retry twice.").is_none());
+
+        // The user's answer makes it a comment, which later edits leave alone.
+        let id = reasons()[1].id.clone();
+        mutate_store(&doc, |s| apply_reply(s.annotations.iter_mut().find(|a| a.id == id).unwrap(), "user", "says who?", "t")).unwrap();
+        assert_eq!(open(), 1);
+
+        // Rewriting explained text retires the reason that no longer applies.
+        std::fs::write(&doc, "Cap at 5.\n\nRetry once.\n\nShip it.\n").unwrap();
+        call_in(&home, "add_annotation", &json!({ "path": doc, "quote": "Cap at 5.", "note": "Tighter.", "kind": "change" })).unwrap();
+        call_in(&home, "add_annotation", &json!({ "path": doc, "quote": "Cap at 5.", "note": "Tighter still.", "kind": "change" })).unwrap();
+        assert_eq!(reasons().iter().map(|a| a.note.as_str()).collect::<Vec<_>>(), ["The API drops one in ten.", "Tighter still."]);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_reason_lands_on_the_copy_its_comment_was_about() {
+        let home = std::env::temp_dir().join("glance-test-mcp-reason-copies");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        let path = home.join("d.md");
+        std::fs::write(&path, "Retry once.\n\na\n\nRetry once.\n\nb\n\nRetry once.\n").unwrap();
+        let doc = path.to_string_lossy().into_owned();
+        for (id, line) in [("c5", 5), ("c9", 9)] {
+            let c = Annotation { line_hint: LineHint { start: line, end: line }, ..ann(id, "Retry forever.", "open") };
+            mutate_store(&doc, |s| push_annotation(s, c.clone())).unwrap();
+            call_in(&home, "resolve_annotation", &json!({ "path": doc, "id": id, "note": id, "changed": "Retry once." })).unwrap();
+        }
+        let reasons = || {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let all = read_store(&doc).unwrap().annotations;
+            all.iter().filter(|a| a.kind.is_some()).map(|a| (a.note.clone(), resolve_anchor(&text, a).start_line.unwrap())).collect::<Vec<_>>()
+        };
+        assert_eq!(reasons(), [("c5".to_string(), 5), ("c9".to_string(), 9)]);
+
+        // Explaining the same text again replaces its reason, though its line moved.
+        std::fs::write(&path, "new\n\nnew\n\nCap at 10.\n").unwrap();
+        mutate_store(&doc, |s| {
+            s.annotations.clear();
+            push_annotation(s, Annotation { kind: Some("change".into()), author: "claude".into(), ..ann("old", "Cap at 10.", "open") });
+        })
+        .unwrap();
+        call_in(&home, "add_annotation", &json!({ "path": doc, "quote": "Cap at 10.", "note": "again", "kind": "change" })).unwrap();
+        assert_eq!(reasons(), [("again".to_string(), 5)]);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn damaged_store_errors_on_every_tool_and_is_left_alone() {
         let home = std::env::temp_dir().join("glance-test-mcp-damaged");
         let _ = std::fs::remove_dir_all(&home);
@@ -2158,21 +2278,22 @@ fn tool_schemas() -> Value {
                 "properties": {
                     "path": { "type": "string", "description": PATH_DESC },
                     "id": { "type": "string" },
-                    "note": { "type": "string", "description": "One line saying what you changed. Appended to the comment's thread as your reply." }
+                    "note": { "type": "string", "description": "One line saying what you changed. Appended to the comment's thread as your reply. With `changed`, the user sees the new text and their comment next to it, so don't restate either: say how you settled it, such as why this value or wording, or what else it affects." },
+                    "changed": { "type": "string", "description": "The main text you wrote or edited for this comment, a phrase or sentence copied verbatim from the file as it is now. Glance shows your note and the user's comment beside that change." }
                 },
                 "required": ["path", "id"]
             }
         },
         {
             "name": "add_annotation",
-            "description": "Leave a pointer of your own on the file: a short note attached to a verbatim quote, shown in Glance as a Claude card. Use it for a 'look here' the user should see in the document; do not restate what you already said in chat. With kind \"decision\" and options, it becomes a question the user answers with one click; with kind \"risk\", a warning pinned above the comments.",
+            "description": "Leave a pointer of your own on the file: a short note attached to a verbatim quote, shown in Glance as a Claude card. Use it for a 'look here' the user should see in the document; do not restate what you already said in chat. With kind \"decision\" and options, it becomes a question the user answers with one click; with kind \"risk\", a warning pinned above the comments; with kind \"change\", your reason for an edit, shown beside it until the user has reviewed it.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": PATH_DESC },
                     "quote": { "type": "string", "description": "Text copied verbatim from the file. The call fails if it is not found." },
-                    "note": { "type": "string", "description": "One line saying what to look at and why. For a decision, the question; for a risk, what could go wrong." },
-                    "kind": { "type": "string", "enum": ["decision", "risk"], "description": "Optional. Pins the card to the top of the user's comments." },
+                    "note": { "type": "string", "description": "One line saying what to look at and why. For a decision, the question; for a risk, what could go wrong; for a change, why you made it, not what it says." },
+                    "kind": { "type": "string", "enum": ["decision", "risk", "change"], "description": "Optional. A decision or risk is pinned to the top of the user's comments. A change explains an edit you made that no comment asked for; for one that did, use resolve_annotation with `changed`." },
                     "options": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": MAX_OPTIONS, "description": "The choices for a decision, a few words each, your recommendation first." },
                     "prefix": { "type": "string", "description": "Optional text immediately before the quote, to disambiguate repeated phrases." },
                     "suffix": { "type": "string", "description": "Optional text immediately after the quote." },
@@ -2511,9 +2632,33 @@ fn call_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, Str
         "resolve_annotation" => {
             let id = required_str(args, "id", false)?;
             let note = str_arg(args, "note")?;
+            let reason = match str_arg(args, "changed")?.filter(|q| !q.trim().is_empty()) {
+                None => None,
+                Some(quote) => {
+                    let why = note.map(str::trim).filter(|n| !n.is_empty()).ok_or("'changed' needs a 'note' saying what you changed")?;
+                    let text = read_doc(path)?;
+                    // The new text may appear more than once: take the copy by the comment.
+                    let store = read_store_with_key(spelled, path)?;
+                    let near = store.annotations.iter().find(|c| c.id == id).map(|c| match resolve_anchor(&text, c) {
+                        Resolution { start_line: Some(start), end_line: Some(end), .. } => LineHint { start, end },
+                        _ => c.line_hint.clone(),
+                    });
+                    let mut a = Annotation { kind: Some("change".into()), ..claude_annotation(path, quote, why, "", "", near) };
+                    a.extra.insert("answers".into(), id.into());
+                    anchor_new(&mut a, &text, false).map_err(|_| "'changed' was not found in the file, so nothing was resolved. Pass text copied from the file as it is after your edit.")?;
+                    Some((a, text))
+                }
+            };
             // Read-modify-write under the shared cross-process lock so a
             // concurrent add/remove from the GUI isn't clobbered.
-            match mutate_store_with_key(spelled, path, |store| apply_resolve(store, id, note))? {
+            let outcome = mutate_store_with_key(spelled, path, |store| {
+                let outcome = apply_resolve(store, id, note);
+                if let (ResolveOutcome::Resolved, Some((a, text))) = (&outcome, &reason) {
+                    push_claude(store, a.clone(), text);
+                }
+                outcome
+            })?;
+            match outcome {
                 ResolveOutcome::Resolved => Ok(text_result(json!({ "ok": true, "id": id }))),
                 ResolveOutcome::AlreadyResolved { by, at } => {
                     let who = by.as_deref().unwrap_or("someone");
@@ -2523,7 +2668,7 @@ fn call_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, Str
                         "alreadyResolved": true,
                         "resolvedBy": by,
                         "resolvedAt": at,
-                        "message": format!("Already resolved by {who}; left unchanged and no note added. Use reply_annotation to comment on it."),
+                        "message": format!("Already resolved by {who}; left unchanged and no note added. Use reply_annotation to comment on it, or add_annotation with kind \"change\" to explain an edit."),
                     })))
                 }
                 ResolveOutcome::NotFound => Err(format!("no annotation '{id}'")),
@@ -2539,25 +2684,8 @@ fn call_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, Str
             let has_hint = hint.is_some();
             let (kind, options) = card_args(args)?;
             let mut a = Annotation { kind, options, ..claude_annotation(path, quote, note, prefix, suffix, hint) };
-            let r = resolve_anchor(&text, &a);
-            // A missing quote resolves to "drifted" when the line hint is in
-            // range and "orphaned" otherwise; neither means the text is there.
-            if r.anchor == "orphaned" || r.anchor == "drifted" {
-                return Err("quote not found in file; pass the exact text".to_string());
-            }
-            if !has_hint {
-                if let (Some(s), Some(e)) = (r.start_line, r.end_line) {
-                    a.line_hint = LineHint { start: s, end: e };
-                }
-            }
-            let stored = mutate_store_with_key(spelled, path, |store| {
-                let mut a = a.clone();
-                while store.annotations.iter().any(|b| b.id == a.id) {
-                    a.id = unique_id(&a.id);
-                }
-                push_annotation(store, a);
-                store.annotations.last().cloned().unwrap()
-            })?;
+            anchor_new(&mut a, &text, has_hint)?;
+            let stored = mutate_store_with_key(spelled, path, |store| push_claude(store, a.clone(), &text))?;
             Ok(text_result(serde_json::to_value(view_of(&stored, &text)).unwrap()))
         }
         "reply_annotation" => {
@@ -2601,8 +2729,8 @@ fn tool_error(message: &str) -> Value {
     json!({ "content": [ { "type": "text", "text": message } ], "isError": true })
 }
 
-/// What Claude is told about Glance at the start of every session. Only plan
-/// cards need saying up front: by the time a skill would load, the plan is in.
+/// What Claude is told about Glance at the start of every session, for what it
+/// has to know before a skill would load. By then a plan is already in.
 /// `plan_cards` reads the two sections it asks for.
 const PLAN_CARD_INSTRUCTIONS: &str = "The user reviews your plans in Glance and often skims them, so Glance pins two sections of the plan file as cards. In plan mode, write them near the top of the plan, before you call ExitPlanMode. `## Decisions for you`: one bullet per choice you made that the user could reasonably make differently and that would change the work. The bullet is the question on one line, with 2 to 4 short nested bullets as the options, yours first and ending in `(recommended)`; write the plan as if it were chosen. `## Risks`: one bullet per thing that could break, lose data or be hard to undo, on one line. At most 3 decisions and 2 risks, only real ones; leave a section out when it would be empty. When a plan comes back with a decision answered, update the plan to match and take that decision out of the section.";
 
@@ -2610,16 +2738,17 @@ const PLAN_CARD_INSTRUCTIONS: &str = "The user reviews your plans in Glance and 
 /// summary in chat.
 const DEBRIEF_INSTRUCTIONS: &str = "When you finish a task that took many steps, such as research, an investigation, a review or a change with several parts, and the user has to judge or act on the result, call this server's `debrief` tool, then reply in chat with the outcome in a sentence or two and how many decisions are waiting in Glance. Don't repeat the debrief in chat. Skip it for quick answers and small fixes, when nothing needs judging, in plan mode, and if you are a subagent.";
 
+/// Up front because Claude edits a doc without loading the skill.
+const REASON_INSTRUCTIONS: &str = "When you revise a markdown document the user is reviewing in Glance, give the reason for each change that alters its meaning, right after the edit. If a comment asked for it, pass `changed` to `resolve_annotation`; otherwise call `add_annotation` with kind `change`. Skip typos, formatting, new files and plan mode.";
+
 fn initialize_result(plan_review: bool, debriefs: bool) -> Value {
     let mut out = json!({
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": { "tools": {}, "resources": {} },
         "serverInfo": { "name": "glance", "version": env!("CARGO_PKG_VERSION") }
     });
-    let parts: Vec<&str> = [(plan_review, PLAN_CARD_INSTRUCTIONS), (debriefs, DEBRIEF_INSTRUCTIONS)].into_iter().filter(|(on, _)| *on).map(|(_, t)| t).collect();
-    if !parts.is_empty() {
-        out["instructions"] = parts.join("\n\n").into();
-    }
+    let parts: Vec<&str> = [(true, REASON_INSTRUCTIONS), (plan_review, PLAN_CARD_INSTRUCTIONS), (debriefs, DEBRIEF_INSTRUCTIONS)].into_iter().filter(|(on, _)| *on).map(|(_, t)| t).collect();
+    out["instructions"] = parts.join("\n\n").into();
     out
 }
 

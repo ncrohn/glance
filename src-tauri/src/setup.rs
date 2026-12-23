@@ -219,8 +219,12 @@ A `Glance:` line that arrives while you are idle, or with a prompt, saying the u
 
 1. If the comment is `drifted`, `orphaned`, or you cannot tell what it asks for, call `reply_annotation(path: "<absolute-path>", id: "<id>", text: "<question or reason>")` with your question, or the reason you are not making the change. Do not ask in chat what you can ask on the card. A replied-to comment stays open until the user answers there; move on to the next one.
 2. Otherwise make the change the comment asks for, at the indicated lines.
-3. Call `resolve_annotation(path: "<absolute-path>", id: "<id>", note: "<what changed>")`. `note` is one line saying what you changed ("Cut the cap to 5 min; batch keeps 10"). It flips to resolved live in Glance, with your note on the card, so the user sees it handled without reading the diff.
+3. Call `resolve_annotation(path: "<absolute-path>", id: "<id>", note: "<what changed>")`. `note` is one line saying what you changed ("Cut the cap to 5 min; batch keeps 10"). It flips to resolved live in Glance, with your note on the card, so the user sees it handled without reading the diff. If you edited the document, also pass `changed`: a phrase or sentence copied from the text you wrote. Glance then shows your note and the user's comment beside that change, so make the note say what neither does: why this value or wording, or what else it affects.
 4. When done, call `list_annotations` again to confirm nothing is still open.
+
+## Say why you changed something
+
+Glance marks what changed since the user last reviewed, but not why. When you change the meaning of a document they are reviewing and no comment asked for it, call `add_annotation(path: "<absolute-path>", quote: "<text you wrote>", note: "<why>", kind: "change")` after the edit. For something you removed, quote the text next to the gap. Give the reason, not a description: "The API caps batches at 10", not "Changed 20 to 10". One per change that matters; skip typos and formatting. The user can reply to a reason, and then it shows up in `list_annotations` like any comment.
 
 ## Point the user at something
 

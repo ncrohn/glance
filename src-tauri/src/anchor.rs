@@ -35,6 +35,7 @@ pub struct Annotation {
     pub replies: Vec<Reply>,
     /// Set on Claude's cards that ask or warn: "decision" (a question with
     /// `options`, the recommended one first, answered by a reply) or "risk".
+    /// "change" says why Claude changed the quoted text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -53,6 +54,12 @@ impl Annotation {
 
     pub fn is_decision(&self) -> bool {
         self.kind.as_deref() == Some("decision")
+    }
+
+    /// Claude's reason for a change, which asks nothing of anyone. Once the user
+    /// answers it, it is a comment like any other.
+    pub fn is_unanswered_reason(&self) -> bool {
+        self.kind.as_deref() == Some("change") && !self.replies.iter().any(|r| r.author == "user")
     }
 
     /// An open decision waiting on the user. A pick stands when Claude replies;

@@ -50,6 +50,7 @@ vi.mock("./ipc", () => ({
   readAnnotations: async (p: string) => ({ docPath: p, annotations: clone(storeFor(p).list) }),
   addStoredAnnotation: async (p: string, a: Annotation) => {
     const s = storeFor(p);
+    if (s.list.some((x) => x.id === a.id)) return;
     const added = { ...clone(a), number: a.number || s.next };
     s.next = Math.max(s.next, added.number + 1);
     s.list.push(added);
@@ -383,5 +384,40 @@ describe("comment positions follow the document text", () => {
     await flush();
     await emit("menu-save", undefined);
     expect(env.fs.get("/a.md")).toBe(agent + "k");
+  });
+});
+
+describe("reasons for changes", () => {
+  const reason = (id: string, quote = "hello"): Annotation => ({ ...annotation(id), quote, author: "claude", kind: "change", note: "why" });
+  const card = (id: string) => document.querySelector<HTMLElement>(`#rail .note-card[data-annotation-id="${id}"]`);
+
+  it("keeps a reply being typed when Claude rewrites the text and drops the reason", async () => {
+    await openWith(reason("r"));
+    card("r")!.querySelector<HTMLButtonElement>('[title="Reply"]')!.click();
+    const box = card("r")!.querySelector("textarea")!;
+    box.value = "half typed";
+    box.dispatchEvent(new Event("input"));
+
+    env.fs.set("/a.md", "goodbye world\n");
+    env.handlers.get("file-changed")!({ path: "/a.md", contents: "goodbye world\n" });
+    await flush();
+    expect(card("r")!.querySelector("textarea")!.value).toBe("half typed");
+
+    storeFor("/a.md").list = [reason("other", "goodbye")];
+    env.handlers.get("annotations-changed")!("/a.md");
+    await flush();
+    expect(card("r")!.querySelector("textarea")!.value).toBe("half typed");
+    expect(storeFor("/a.md").list.map((a) => a.id)).toEqual(["other", "r"]);
+  });
+
+  it("clicking a card scrolls to its block when the text starts partway through it", async () => {
+    env.fs.set("/a.md", "one\ntwo\nhello there\n");
+    storeFor("/a.md").list = [reason("r")];
+    env.launch = ["/a.md"];
+    await boot();
+    const went: Element[] = [];
+    Element.prototype.scrollIntoView = function () { went.push(this); };
+    card("r")!.click();
+    expect(went.map((e) => e.tagName)).toEqual(["P"]);
   });
 });

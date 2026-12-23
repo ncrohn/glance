@@ -136,3 +136,74 @@ describe("decision and risk cards", () => {
     expect(render([{ ...decision, status: "resolved" }]).options.every((o) => o.disabled)).toBe(true);
   });
 });
+
+describe("reasons for changes", () => {
+  const base = { prefix: "", suffix: "", lineHint: { start: 1, end: 1 }, status: "open", author: "claude", createdAt: "2026-01-01" } as const;
+  const at = (id: string, line: number, anchor = "exact") => ({ id, startLine: line, endLine: line, anchor }) as never;
+  const comment = { ...base, id: "c", number: 1, author: "user", quote: "old", note: "Go lower?", status: "resolved" } as Annotation;
+  const reason = (id: string, extra: Partial<Annotation> = {}) => ({ ...base, id, number: 2, kind: "change", quote: "ten **records**", note: "The API caps it.", ...extra }) as Annotation;
+  const show = (list: Annotation[], res: Record<string, never>) => {
+    const rail = document.createElement("div");
+    renderRail(rail, list, res, assignMarkers(list, res), {} as never, { pref: "open", resolvedOpen: false } as never);
+    return rail;
+  };
+
+  it("shows what changed, why, and the comment that asked for it, without counting it as open", () => {
+    const rail = show([comment, reason("r", { answers: "c" })], { r: at("r", 1) });
+    const c = rail.querySelector(".note-card.reason")!;
+    expect(c.querySelector(".note-changed")!.textContent).toBe("ten records");
+    expect(c.querySelector(".note-text")!.textContent).toBe("The API caps it.");
+    expect(c.querySelector(".note-prompt")!.textContent).toBe("Your comment 1Go lower?");
+    expect(rail.querySelector(".rail-count")!.textContent).toBe("1 reason");
+    expect(Array.from(c.querySelectorAll<HTMLElement>(".note-action")).map((b) => b.title)).toEqual(["Dismiss", "Reply"]);
+  });
+
+  it("names the pick when a decision led to the change, and nothing when its comment is gone", () => {
+    const decision = { ...comment, author: "claude", kind: "decision", options: ["Keep", "Drop"], replies: [{ author: "user", text: "Drop", createdAt: "t" }] } as Annotation;
+    expect(show([decision, reason("r", { answers: "c" })], { r: at("r", 1) }).querySelector(".note-prompt")!.textContent).toBe("Your pick on 1Drop");
+    expect(show([reason("r", { answers: "c" })], { r: at("r", 1) }).querySelector(".note-prompt")).toBeNull();
+  });
+
+  it("becomes an open comment once the user answers, and is hidden once its text is gone", () => {
+    const answered = reason("r", { replies: [{ author: "user", text: "says who?", createdAt: "t" }] });
+    const rail = show([answered], { r: at("r", 1) });
+    expect(rail.querySelector(".rail-count")!.textContent).toBe("1 open");
+    expect(rail.querySelector(".note-card.reason")).toBeNull();
+    expect(show([reason("r")], { r: at("r", 1, "drifted") }).querySelector(".note-card")).toBeNull();
+  });
+
+  it("quotes the user's latest words when they followed up on their comment", () => {
+    const followed = { ...comment, replies: [{ author: "claude", text: "How low?", createdAt: "t" }, { author: "user", text: "Make it 5", createdAt: "t" }] } as Annotation;
+    expect(show([followed, reason("r", { answers: "c" })], { r: at("r", 1) }).querySelector(".note-prompt")!.textContent).toBe("Your reply on 1Make it 5");
+  });
+
+  it("hides the rail when the only reason's text is gone", () => {
+    expect(show([reason("r")], { r: at("r", 1, "drifted") }).classList.contains("empty")).toBe(true);
+    expect(show([reason("r")], { r: at("r", 1) }).classList.contains("empty")).toBe(false);
+  });
+
+  it("stacks why chips below other markers on the same block", () => {
+    const view = document.createElement("div");
+    view.innerHTML = '<p data-sourceline="1">ten records</p>';
+    const list = [{ ...comment, status: "open", quote: "ten" } as Annotation, reason("r1"), reason("r2")];
+    const res = { c: at("c", 1), r1: at("r1", 1), r2: at("r2", 1) } as Record<string, never>;
+    applyHighlights(view, list, res, assignMarkers(list, res));
+    const tops = () => Array.from(view.querySelectorAll<HTMLElement>(".anno-gutter-marker")).map((c) => parseFloat(c.style.top));
+    expect(tops()).toEqual([0, 20, 40]);
+    relayoutGutterMarkers(view);
+    expect(tops()).toEqual([0, 20, 40]);
+  });
+
+  it("puts a why chip beside the change and leaves its text unmarked", () => {
+    const view = document.createElement("div");
+    view.innerHTML = '<p data-sourceline="1">ten records</p>';
+    const opened = vi.fn();
+    const list = [reason("r")];
+    const res = { r: at("r", 1) } as Record<string, never>;
+    applyHighlights(view, list, res, assignMarkers(list, res), opened);
+    const chip = view.querySelector<HTMLElement>(".anno-gutter-marker.reason")!;
+    expect([chip.textContent, chip.title, view.querySelector("mark")]).toEqual(["why", "The API caps it.", null]);
+    chip.click();
+    expect(opened).toHaveBeenCalledWith("r");
+  });
+});
