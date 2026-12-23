@@ -75,6 +75,9 @@ pub fn md_paths_from_argv(argv: &[String], cwd: &Path) -> Vec<String> {
 /// Passed by `glance-mcp --plan` with the plan it is holding.
 pub const PLAN_REVIEW_FLAG: &str = "--plan-review";
 
+/// Passed by glance-mcp when it has already recorded who owns the doc.
+pub const KEEP_OWNER_FLAG: &str = "--keep-owner";
+
 /// The Claude Code session a launch came from: one `--session=<id>` token, as
 /// `mdview` and the auto-open hook pass it, before any `--`. An id that isn't
 /// `[A-Za-z0-9-]{1,64}` is ignored. [`md_paths_from_argv`] drops the token as a

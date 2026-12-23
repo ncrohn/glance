@@ -228,9 +228,18 @@ Use `add_annotation(path: "<absolute-path>", quote: "<verbatim text>", note: "<o
 
 When you need the user to choose, add `kind: "decision"` and `options` (2 to 4 short choices, your recommendation first). The card gets a button per option, and their pick comes back as a reply. Act on it, then resolve the card. Use `kind: "risk"` for something that could break, lose data or be hard to undo. Both are pinned above the other comments.
 
+## Debrief a big task
+
+Call `debrief` when the user asks for a debrief, or when the Glance server's instructions ask you to end big tasks with one. The user can turn those instructions off, so without them don't write one unasked. It writes a one-page doc in `~/.glance/debriefs/`, opens it, and makes each decision a card. It refuses text that runs long, so cut to what matters rather than splitting it up.
+
+- Say what each claim rests on: `checked` only if you ran or read something that shows it.
+- Give each decision enough `context` for someone who has never seen the question.
+- In chat, give the outcome in a sentence or two and stop.
+- To change a debrief, call `debrief` again with `revise` set to its path. Don't edit the file.
+
 ## Etiquette
 
-- Your tools are `list_annotations`, `get_annotation`, `resolve_annotation`, `reply_annotation`, `add_annotation`. Annotations you create show as yours.
+- Your tools are `list_annotations`, `get_annotation`, `resolve_annotation`, `reply_annotation`, `add_annotation`, `debrief`. Annotations you create show as yours.
 - Resolve a comment only after you actually addressed it. One resolve per comment, always with a `note`.
 - Replies belong on the card, not in chat. Keep them to a line or two.
 "#
@@ -510,6 +519,23 @@ pub fn plan_hook_script(mcp_bin: &str) -> String {
 # Glance isn't running or gives no answer, so Claude Code asks as usual.
 if [ -x __MCP_BIN__ ]; then
   exec __MCP_BIN__ --plan 2>/dev/null
+fi
+exit 0
+"#;
+    TEMPLATE.replace("__MCP_BIN__", &sh_quote(mcp_bin))
+}
+
+/// The debrief owner hook script (Claude Code only). Runs `glance-mcp --own`
+/// with the hook event JSON on stdin, so the user's answers go to the session
+/// that is live now. Always exits 0.
+pub fn own_hook_script(mcp_bin: &str) -> String {
+    const TEMPLATE: &str = r#"#!/bin/sh
+# Glance debrief owner (PostToolUse, debrief). Tells Glance which session wrote
+# a debrief, so the user's answers reach it. The MCP server can't: Claude Code
+# doesn't update its session id after /clear. stdin (the hook event JSON) is
+# passed straight through to glance-mcp. Always exits 0.
+if [ -x __MCP_BIN__ ]; then
+  __MCP_BIN__ --own >/dev/null 2>&1 || true
 fi
 exit 0
 "#;
@@ -1075,8 +1101,8 @@ fn guidance_uninstall_plan(path: PathBuf) -> Result<Plan, String> {
 }
 
 /// The files Glance writes into a client's skill dir.
-const SKILL_FILES: [&str; 7] =
-    ["SKILL.md", "open-md-hook.sh", "pending-hook.sh", "guard-hook.sh", "wait-hook.sh", "idle-hook.sh", "plan-hook.sh"];
+const SKILL_FILES: [&str; 8] =
+    ["SKILL.md", "open-md-hook.sh", "pending-hook.sh", "guard-hook.sh", "wait-hook.sh", "idle-hook.sh", "plan-hook.sh", "own-hook.sh"];
 /// Records the SHA-1 of each file Glance wrote into the skill dir, so remove
 /// deletes only those files, and only while they are unchanged.
 const SKILL_MANIFEST: &str = ".glance-manifest.json";
@@ -1129,6 +1155,7 @@ fn legacy_skill_file(name: &str, contents: &str) -> bool {
         "guard-hook.sh" => contents.starts_with("#!/bin/sh\n# Glance unsaved-edit guard (PreToolUse)."),
         "wait-hook.sh" => contents.starts_with("#!/bin/sh\n# Glance wake waiter (Stop, asyncRewake)."),
         "plan-hook.sh" => contents.starts_with("#!/bin/sh\n# Glance plan review (PreToolUse, ExitPlanMode)."),
+        "own-hook.sh" => contents.starts_with("#!/bin/sh\n# Glance debrief owner (PostToolUse, debrief)."),
         "idle-hook.sh" => contents.starts_with("#!/bin/sh\n# Glance turn-end hook (Interrupt, StopFailure, SessionEnd)."),
         _ => false,
     }
@@ -1314,7 +1341,8 @@ pub fn sync_plan_hook(home: &Path, on: bool) -> Result<(), String> {
 /// Add the Claude-only hooks to Claude's hooks install `plan`: the unsaved-edit
 /// guard (`guard-hook.sh`, a `PreToolUse` entry for `Write|Edit`), plan review
 /// (`plan-hook.sh`, a `PreToolUse` entry for `ExitPlanMode`), the wake
-/// waiter (`wait-hook.sh`, a `Stop` entry with `asyncRewake`) and the turn-end
+/// waiter (`wait-hook.sh`, a `Stop` entry with `asyncRewake`), the debrief owner
+/// (`own-hook.sh`, a `PostToolUse` entry for the `debrief` tool) and the turn-end
 /// hook (`idle-hook.sh`, under each of [`IDLE_EVENTS`] that `version` has), all scripts in the
 /// skill manifest. Codex keeps the shared plan as is.
 fn with_claude_guard(
@@ -1353,6 +1381,16 @@ fn with_claude_guard(
         &as_strs(&wait_cmds[1..]),
         &[("asyncRewake", "true"), ("timeout", WAIT_HOOK_TIMEOUT)],
     )?;
+    let own_path = skill_dir.join("own-hook.sh");
+    let own_cmds = hook_commands(&own_path);
+    settings.contents = merge_settings_hook_in(
+        &settings.contents,
+        CLAUDE_SETTINGS_FILE,
+        "PostToolUse",
+        Some("mcp__glance__debrief"),
+        &own_cmds[0],
+        &as_strs(&own_cmds[1..]),
+    )?;
     let idle_path = skill_dir.join("idle-hook.sh");
     let idle_cmds = hook_commands(&idle_path);
     for (event, _) in IDLE_EVENTS.iter().filter(|(_, since)| version.is_some_and(|v| v >= *since)) {
@@ -1366,6 +1404,7 @@ fn with_claude_guard(
         )?;
     }
     let idle = FileWrite { path: idle_path, contents: idle_hook_script(&bins.mcp_bin), executable: true };
+    let own = FileWrite { path: own_path, contents: own_hook_script(&bins.mcp_bin), executable: true };
     let guard = FileWrite { path: guard_path, contents: guard_hook_script(&bins.mcp_bin), executable: true };
     let review = FileWrite { path: plan_path, contents: plan_hook_script(&bins.mcp_bin), executable: true };
     let wait = FileWrite { path: wait_path, contents: wait_hook_script(&bins.mcp_bin), executable: true };
@@ -1377,10 +1416,12 @@ fn with_claude_guard(
         ours.push(&wait);
         ours.push(&idle);
         ours.push(&review);
+        ours.push(&own);
         manifest_write(skill_dir, &ours)
     };
     let at = writes.iter().position(|w| w.path == settings_path).unwrap_or(writes.len());
     writes.insert(at, manifest);
+    writes.insert(at, own);
     writes.insert(at, review);
     writes.insert(at, idle);
     writes.insert(at, wait);
@@ -1472,6 +1513,9 @@ impl ClientAdapter for ClaudeAdapter {
         let plan_cmds = hook_commands(&skill_dir.join("plan-hook.sh"));
         let after_plan = remove_settings_hook_for(next.as_ref().unwrap_or(&base), "PreToolUse", &as_strs(&plan_cmds), CLAUDE_SETTINGS_FILE)?;
         next = after_plan.or(next);
+        let own_cmds = hook_commands(&skill_dir.join("own-hook.sh"));
+        let after_own = remove_settings_hook_for(next.as_ref().unwrap_or(&base), "PostToolUse", &as_strs(&own_cmds), CLAUDE_SETTINGS_FILE)?;
+        next = after_own.or(next);
         let idle_cmds = hook_commands(&skill_dir.join("idle-hook.sh"));
         for (event, _) in IDLE_EVENTS {
             let after = remove_settings_hook_for(next.as_ref().unwrap_or(&base), event, &as_strs(&idle_cmds), CLAUDE_SETTINGS_FILE)?;
@@ -2145,7 +2189,11 @@ mod tests {
             app_bin: "/Applications/Glance.app/Contents/MacOS/glance".to_string(),
         };
         let writes = plan_writes(ClaudeAdapter.open_hook(&home, &bins).unwrap());
-        assert_eq!(writes.len(), 8);
+        assert_eq!(writes.len(), 9);
+        let own = writes.iter().find(|w| w.path.ends_with("own-hook.sh")).expect("own-hook.sh write");
+        assert!(own.executable);
+        assert!(own.contents.contains("'/Applications/Glance.app/Contents/MacOS/glance-mcp' --own"));
+        assert!(legacy_skill_file("own-hook.sh", &own.contents));
         let plan = writes.iter().find(|w| w.path.ends_with("plan-hook.sh")).expect("plan-hook.sh write");
         assert!(plan.executable);
         assert!(plan.contents.contains("exec '/Applications/Glance.app/Contents/MacOS/glance-mcp' --plan"));
@@ -2160,7 +2208,7 @@ mod tests {
         assert!(guard.contents.contains("'/Applications/Glance.app/Contents/MacOS/glance-mcp' --guard"));
         let manifest = writes.iter().find(|w| w.path.ends_with(SKILL_MANIFEST)).expect("a manifest write");
         let files: serde_json::Value = serde_json::from_str(&manifest.contents).unwrap();
-        for name in ["open-md-hook.sh", "pending-hook.sh", "guard-hook.sh", "wait-hook.sh", "idle-hook.sh", "plan-hook.sh"] {
+        for name in ["open-md-hook.sh", "pending-hook.sh", "guard-hook.sh", "wait-hook.sh", "idle-hook.sh", "plan-hook.sh", "own-hook.sh"] {
             assert!(files["files"][name].is_string(), "{name} in manifest");
         }
         let open = writes.iter().find(|w| w.path.ends_with("open-md-hook.sh")).expect("open-md-hook.sh write");
@@ -2173,6 +2221,8 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&settings.contents).unwrap();
         assert_eq!(v["hooks"]["PostToolUse"][0]["matcher"], "Write");
         assert!(v["hooks"]["PostToolUse"][0]["hooks"][0]["command"].as_str().unwrap().ends_with("open-md-hook.sh"));
+        assert_eq!(v["hooks"]["PostToolUse"][1]["matcher"], "mcp__glance__debrief");
+        assert!(v["hooks"]["PostToolUse"][1]["hooks"][0]["command"].as_str().unwrap().ends_with("own-hook.sh"));
         let ups = &v["hooks"]["UserPromptSubmit"][0];
         assert!(ups.get("matcher").is_none(), "UserPromptSubmit entries carry no matcher");
         assert!(ups["hooks"][0]["command"].as_str().unwrap().ends_with("pending-hook.sh"));
