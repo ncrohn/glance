@@ -1,5 +1,6 @@
 pub mod anchor;
 pub mod annotations;
+pub mod debrief;
 pub mod plan;
 pub mod plan_cards;
 pub mod reviewed;
@@ -45,6 +46,9 @@ struct WakeClaudeItem(CheckMenuItem<tauri::Wry>);
 
 /// Handle to Glance → Review Claude's plans in Glance, kept in step the same way.
 struct PlanReviewItem(CheckMenuItem<tauri::Wry>);
+
+/// Handle to Glance → Ask Claude to debrief big tasks, likewise.
+struct DebriefsItem(CheckMenuItem<tauri::Wry>);
 
 #[tauri::command]
 fn set_show_in_finder_enabled(
@@ -425,6 +429,12 @@ pub fn run() {
                         let _ = item.0.set_checked(wake::plan_review_enabled());
                     }
                 }
+                "debriefs" => {
+                    let _ = wake::set_debriefs_enabled(!wake::debriefs_enabled());
+                    if let Some(item) = app.try_state::<DebriefsItem>() {
+                        let _ = item.0.set_checked(wake::debriefs_enabled());
+                    }
+                }
                 "about_glance" => {
                     let _ = app.emit("show-about", ());
                 }
@@ -502,6 +512,15 @@ pub fn run() {
                 None::<&str>,
             )?;
             app.manage(PlanReviewItem(plan_review_item.clone()));
+            let debriefs_item = CheckMenuItem::with_id(
+                handle,
+                "debriefs",
+                "Ask Claude to debrief big tasks",
+                true,
+                wake::debriefs_enabled(),
+                None::<&str>,
+            )?;
+            app.manage(DebriefsItem(debriefs_item.clone()));
             // Custom, not PredefinedMenuItem::quit: the predefined item sends
             // terminate: straight to NSApp, which nothing here can intercept,
             // so unsaved edits would be dropped without a prompt.
@@ -525,6 +544,7 @@ pub fn run() {
                     &remove_cli_item,
                     &wake_claude_item,
                     &plan_review_item,
+                    &debriefs_item,
                     &PredefinedMenuItem::separator(handle)?,
                     &PredefinedMenuItem::hide(handle, None)?,
                     &quit_item,

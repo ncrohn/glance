@@ -12,8 +12,8 @@
 //! - `waiters/<session>`: `<token> <pid>` of the waiter the `Stop` hook started
 //!   (`glance-mcp --wait`), `busy` while a turn runs, or `idle` once a turn
 //!   ended without a `Stop` (interrupted, API error, session closed).
-//! - `settings.json`: `{"wakeClaude": bool, "planReview": bool}`, absent
-//!   meaning on.
+//! - `settings.json`: `{"wakeClaude": bool, "planReview": bool, "debriefs":
+//!   bool}`, absent meaning on.
 //!
 //! Every write here is best effort: callers ignore errors, so a failure never
 //! fails the save or comment that triggered it.
@@ -144,6 +144,7 @@ pub fn pid_alive(pid: u32) -> bool {
 
 const WAKE_CLAUDE: &str = "wakeClaude";
 const PLAN_REVIEW: &str = "planReview";
+const DEBRIEFS: &str = "debriefs";
 
 /// A switch in `~/.glance/settings.json`. Absent, unreadable or not a bool
 /// means on.
@@ -170,6 +171,15 @@ pub fn set_wake_enabled_in(base: &Path, on: bool) -> Result<(), String> {
 
 pub fn set_plan_review_enabled_in(base: &Path, on: bool) -> Result<(), String> {
     set_setting_in(base, PLAN_REVIEW, on)
+}
+
+/// Whether Claude is asked to debrief big tasks without being told to.
+pub fn debriefs_enabled_in(base: &Path) -> bool {
+    setting_in(base, DEBRIEFS)
+}
+
+pub fn set_debriefs_enabled_in(base: &Path, on: bool) -> Result<(), String> {
+    set_setting_in(base, DEBRIEFS, on)
 }
 
 /// Set one switch, keeping any other keys. A file that isn't a JSON object is
@@ -418,6 +428,14 @@ pub fn plan_review_enabled() -> bool {
 
 pub fn set_plan_review_enabled(on: bool) -> Result<(), String> {
     with_base(|b| set_plan_review_enabled_in(b, on))
+}
+
+pub fn debriefs_enabled() -> bool {
+    glance_dir().is_none_or(|b| debriefs_enabled_in(&b))
+}
+
+pub fn set_debriefs_enabled(on: bool) -> Result<(), String> {
+    with_base(|b| set_debriefs_enabled_in(b, on))
 }
 
 pub fn wake_status(doc: &str) -> WakeStatus {

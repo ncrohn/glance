@@ -103,6 +103,14 @@ Claude's own prompt also appears when Glance isn't running, when you quit it, or
 
 While plan review is on, Claude Code's `/plan` sidebar (wide fullscreen terminals, 2.1.346 and later) doesn't open, because Claude Code turns it off when a hook handles finished plans. Turning plan review off removes the hook, and new sessions get the sidebar back.
 
+### Debriefs
+
+When Claude finishes a big task, it can leave a one-page debrief in Glance instead of a long summary in chat: the outcome, what you need to decide, what could go wrong, what's still open, and the evidence behind each claim. Each claim is marked checked, inferred or not checked, and the most important come first. The tool has length limits, so a bigger task doesn't get a longer debrief.
+
+Each decision is a card. Click an option or reply in your own words, and the session that wrote the debrief picks it up, the same way it does for comments.
+
+Debriefs are kept in `~/.glance/debriefs/`. Claude won't replace one you've edited. **Glance ▸ Ask Claude to debrief big tasks** controls whether Claude does this unprompted, starting with your next session. With it off, you can still ask for one.
+
 ### Review loop
 
 1. Open a markdown file with `mdview`.
@@ -121,6 +129,7 @@ While plan review is on, Claude Code's `/plan` sidebar (wide fullscreen terminal
 | `reply_annotation` | Append a Claude reply to an annotation's thread without resolving it. |
 | `resolve_annotation` | Mark an annotation resolved after applying the change; an optional `note` is appended to the thread as Claude's reply. |
 | `add_annotation` | Attach a one-line note to a verbatim `quote` from the file as a Claude-authored pointer. `kind: "decision"` with 2 to 4 `options` (recommendation first) makes it a question answered with a click; `kind: "risk"` makes it a warning. Both are pinned above the other comments. Fails if the quote is not in the file; returns the stored view with its `number`. |
+| `debrief` | Write a one-page debrief from an outcome, decisions, risks, open items and claims with their evidence, pin its cards, and open it. `revise` replaces an earlier one. |
 
 Every view carries `number`, the stable number Glance shows in the rail and gutter, so Claude can say "comment 3" instead of quoting an id, and `replies`, the thread under the note.
 

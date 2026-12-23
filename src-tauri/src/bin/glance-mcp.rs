@@ -7,6 +7,8 @@ use glance_lib::annotations::{
     adopt_alias_store, apply_reply, has_annotations, mutate_store_with_key, now_iso8601, push_annotation, read_store_with_key,
     store_dir, unique_id, AnnotationStore,
 };
+use glance_lib::debrief::{MAX_CLAIMS, MAX_DECISIONS, MAX_OPEN, MAX_OPTION, MAX_OUTCOME, MAX_RISKS, MAX_TEXT, MAX_TITLE};
+use glance_lib::plan_cards::MAX_OPTIONS;
 use glance_lib::wake::pid_alive;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -186,8 +188,6 @@ fn claude_annotation(path: &str, quote: &str, note: &str, prefix: &str, suffix: 
         extra: Default::default(),
     }
 }
-
-const MAX_OPTIONS: usize = 4;
 
 /// `add_annotation`'s optional `kind` and `options`. A decision needs two to
 /// four different options, since the user answers by picking one; nothing else
@@ -704,13 +704,19 @@ const PLAN_LIMITS: glance_lib::plan::Limits = glance_lib::plan::Limits {
 /// way `mdview` does. No session is passed, so the plan has no owner and the
 /// comments on it don't also wake the session after the hook delivers them.
 fn show_plan(doc: &str) -> bool {
+    open_in_glance(&["--plan-review", doc])
+}
+
+/// Hand `args` to the running Glance, or start it.
+fn open_in_glance(args: &[&str]) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
     let Some(bundle) = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")) else { return false };
     std::process::Command::new("/usr/bin/open")
         .arg("-n")
         .arg("-a")
         .arg(bundle)
-        .args(["--args", "--plan-review", doc])
+        .arg("--args")
+        .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -924,11 +930,40 @@ mod tests {
 
     #[test]
     fn plan_card_instructions_follow_the_plan_review_switch() {
-        assert!(initialize_result(true)["instructions"].as_str().unwrap().contains("ExitPlanMode"));
+        assert!(initialize_result(true, false)["instructions"].as_str().unwrap().contains("ExitPlanMode"));
         for h in [glance_lib::plan_cards::DECISIONS_HEADING, glance_lib::plan_cards::RISKS_HEADING] {
             assert!(PLAN_CARD_INSTRUCTIONS.contains(&format!("`## {h}`")));
         }
-        assert!(initialize_result(false).get("instructions").is_none());
+        assert!(initialize_result(false, false).get("instructions").is_none());
+        let only_debriefs = initialize_result(false, true)["instructions"].as_str().unwrap().to_string();
+        assert!(only_debriefs.contains("`debrief`") && !only_debriefs.contains("ExitPlanMode"));
+        let both = initialize_result(true, true)["instructions"].as_str().unwrap().len();
+        assert!(both < 2048, "Claude Code before 2.1.296 cuts instructions at 2,048 characters: {both}");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn debrief_writes_the_doc_and_reports_its_decisions() {
+        let home = fresh_home("debrief");
+        let args = json!({
+            "title": "Slow search", "outcome": "The index is rebuilt on every query.",
+            "decisions": [{ "question": "Where should it live?", "context": "It is in memory today.", "options": ["SQLite", "JSON"] }],
+            "claims": [{ "claim": "It takes 2 s.", "basis": "checked", "evidence": "`cargo bench`" }]
+        });
+        let call = |args: &Value| handle_in(&home, "tools/call", &json!({ "name": "debrief", "arguments": args })).unwrap().unwrap();
+        let out = tool_json(&call(&args));
+        let path = out["path"].as_str().unwrap();
+        assert!(std::fs::read_to_string(path).unwrap().contains("Where should it live?"));
+        assert_eq!(out["decisions"], json!([{ "number": 1, "question": "Where should it live?" }]));
+        assert_eq!(out["opened"], false, "the test binary isn't in an app bundle");
+        let listed = tool_json(&handle_in(&home, "tools/call", &json!({ "name": "list_annotations", "arguments": { "path": path } })).unwrap().unwrap());
+        assert_eq!(listed[0]["kind"], "decision");
+
+        let mut bad = args.clone();
+        bad["claims"][0]["basis"] = "sure".into();
+        let err = call(&bad);
+        assert_eq!(err["isError"], true);
+        assert!(err["content"][0]["text"].as_str().unwrap().contains("unknown variant"), "{err}");
     }
 
     fn ann(id: &str, quote: &str, status: &str) -> Annotation {
@@ -1655,7 +1690,7 @@ mod tests {
             s(&proj.join("link/../nope.md")),
             s(&proj.join("dangling.md")),
         ] {
-            for tool in TOOL_NAMES {
+            for tool in TOOL_NAMES.iter().filter(|t| **t != "debrief") {
                 let args = json!({ "path": path, "id": "x", "quote": "password", "note": "n", "text": "t" });
                 let err = call_in(&proj, tool, &args).unwrap_err();
                 assert!(err.contains(refused), "{tool} {path}: {err}");
@@ -2120,6 +2155,47 @@ fn tool_schemas() -> Value {
                 },
                 "required": ["path", "id", "text"]
             }
+        },
+        {
+            "name": "debrief",
+            "description": "End a big task with a one-page debrief the user reads in Glance: the outcome, what they need to decide, and the evidence behind each claim. Glance writes and opens the document, and each decision becomes a card they answer with a click. Write for someone who did not follow the work: plain words, one idea per item, no names you made up along the way. When the user answers, you get a line naming the comments: read them with list_annotations, act on them, and resolve each with a note. If the answers change the outcome, call this again with `revise` and drop the decisions they settled.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "maxLength": MAX_TITLE, "description": "What was asked, in a few words." },
+                    "outcome": { "type": "string", "maxLength": MAX_OUTCOME, "description": "What happened or what you found, answering what the user asked. One to three sentences." },
+                    "decisions": {
+                        "type": "array", "maxItems": MAX_DECISIONS,
+                        "description": "Choices only the user can make. Leave out any you can settle yourself.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "question": { "type": "string", "maxLength": MAX_TEXT },
+                                "context": { "type": "string", "maxLength": MAX_TEXT, "description": "What the user needs to know to answer, assuming they have not seen the question before." },
+                                "options": { "type": "array", "items": { "type": "string", "maxLength": MAX_OPTION }, "minItems": 2, "maxItems": MAX_OPTIONS, "description": "A few words each, your recommendation first." }
+                            },
+                            "required": ["question", "context", "options"]
+                        }
+                    },
+                    "risks": { "type": "array", "maxItems": MAX_RISKS, "items": { "type": "string", "maxLength": MAX_TEXT }, "description": "What could break, lose data or be hard to undo." },
+                    "open": { "type": "array", "maxItems": MAX_OPEN, "items": { "type": "string", "maxLength": MAX_TEXT }, "description": "What was asked for but isn't done, and why." },
+                    "claims": {
+                        "type": "array", "minItems": 1, "maxItems": MAX_CLAIMS,
+                        "description": "What the outcome rests on, most important first.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "claim": { "type": "string", "maxLength": MAX_TEXT },
+                                "basis": { "type": "string", "enum": ["checked", "inferred", "unchecked"], "description": "checked: you ran or read something that shows it. inferred: other facts point to it. unchecked: you did not verify it." },
+                                "evidence": { "type": "string", "maxLength": MAX_TEXT, "description": "The command and its result, the file and line, or the link. If not checked, what stopped you." }
+                            },
+                            "required": ["claim", "basis", "evidence"]
+                        }
+                    },
+                    "revise": { "type": "string", "description": "Path of an earlier debrief to replace with this one." }
+                },
+                "required": ["title", "outcome", "claims"]
+            }
         }
     ])
 }
@@ -2270,7 +2346,7 @@ fn text_result(value: Value) -> Value {
     json!({ "content": [ { "type": "text", "text": value.to_string() } ] })
 }
 
-const TOOL_NAMES: &[&str] = &["list_annotations", "get_annotation", "resolve_annotation", "add_annotation", "reply_annotation"];
+const TOOL_NAMES: &[&str] = &["list_annotations", "get_annotation", "resolve_annotation", "add_annotation", "reply_annotation", "debrief"];
 const STATUS_FILTERS: &[&str] = &["open", "resolved", "orphaned", "all"];
 
 /// A string argument, `None` when absent or null. Any other type is an error
@@ -2289,12 +2365,37 @@ fn required_str<'a>(args: &'a Value, key: &str, trim: bool) -> Result<&'a str, S
     v.filter(|s| !s.is_empty()).ok_or_else(|| format!("missing '{key}'"))
 }
 
+/// The `debrief` tool: write the doc, pin its cards and open it as this
+/// session's, so the user's answers come back here.
+fn write_debrief(args: &Value) -> Result<Value, String> {
+    let debrief: glance_lib::debrief::Debrief = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
+    let base = glance_lib::wake::glance_dir().ok_or("no home directory")?;
+    let (path, store) = glance_lib::debrief::write_in(&base, &debrief, &glance_lib::debrief::today(), pid_alive)?;
+    let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| glance_lib::wake::valid_session_id(s)).map(|s| format!("--session={s}"));
+    let opened = open_in_glance(&session.iter().map(String::as_str).chain([path.as_str()]).collect::<Vec<_>>());
+    let decisions: Vec<Value> = store
+        .annotations
+        .iter()
+        .filter(|a| a.is_undecided())
+        .map(|a| json!({ "number": a.number, "question": a.note }))
+        .collect();
+    let next = if opened {
+        "It is open in Glance. Now give the user the outcome in a sentence or two; don't repeat the debrief."
+    } else {
+        "Glance didn't open it, so give the user the path along with the outcome."
+    };
+    Ok(text_result(json!({ "path": path, "opened": opened, "decisions": decisions, "next": next })))
+}
+
 fn call_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, String> {
     if !TOOL_NAMES.contains(&name) {
         return Err(format!("unknown tool '{name}'"));
     }
     if !args.is_object() {
         return Err("'arguments' must be an object".to_string());
+    }
+    if name == "debrief" {
+        return write_debrief(args);
     }
     let doc = doc_path_arg(required_str(args, "path", false)?, root)?;
     let (path, spelled) = (doc.canonical.as_str(), doc.spelled.as_str());
@@ -2416,21 +2517,26 @@ fn tool_error(message: &str) -> Value {
 /// `plan_cards` reads the two sections it asks for.
 const PLAN_CARD_INSTRUCTIONS: &str = "The user reviews your plans in Glance and often skims them, so Glance pins two sections of the plan file as cards. In plan mode, write them near the top of the plan, before you call ExitPlanMode. `## Decisions for you`: one bullet per choice you made that the user could reasonably make differently and that would change the work. The bullet is the question on one line, with 2 to 4 short nested bullets as the options, yours first and ending in `(recommended)`; write the plan as if it were chosen. `## Risks`: one bullet per thing that could break, lose data or be hard to undo, on one line. At most 3 decisions and 2 risks, only real ones; leave a section out when it would be empty. When a plan comes back with a decision answered, update the plan to match and take that decision out of the section.";
 
-fn initialize_result(plan_review: bool) -> Value {
+/// Up front for the same reason: Claude has to know before it writes a long
+/// summary in chat.
+const DEBRIEF_INSTRUCTIONS: &str = "When you finish a task that took many steps, such as research, an investigation, a review or a change with several parts, and the user has to judge or act on the result, call this server's `debrief` tool, then reply in chat with the outcome in a sentence or two and how many decisions are waiting in Glance. Don't repeat the debrief in chat. Skip it for quick answers and small fixes, when nothing needs judging, in plan mode, and if you are a subagent.";
+
+fn initialize_result(plan_review: bool, debriefs: bool) -> Value {
     let mut out = json!({
         "protocolVersion": PROTOCOL_VERSION,
         "capabilities": { "tools": {}, "resources": {} },
         "serverInfo": { "name": "glance", "version": env!("CARGO_PKG_VERSION") }
     });
-    if plan_review {
-        out["instructions"] = PLAN_CARD_INSTRUCTIONS.into();
+    let parts: Vec<&str> = [(plan_review, PLAN_CARD_INSTRUCTIONS), (debriefs, DEBRIEF_INSTRUCTIONS)].into_iter().filter(|(on, _)| *on).map(|(_, t)| t).collect();
+    if !parts.is_empty() {
+        out["instructions"] = parts.join("\n\n").into();
     }
     out
 }
 
 fn handle(method: &str, params: &Value, root: Option<&Path>) -> Option<Result<Value, (i64, String)>> {
     match method {
-        "initialize" => Some(Ok(initialize_result(glance_lib::wake::plan_review_enabled()))),
+        "initialize" => Some(Ok(initialize_result(glance_lib::wake::plan_review_enabled(), glance_lib::wake::debriefs_enabled()))),
         "tools/list" => Some(Ok(json!({ "tools": tool_schemas() }))),
         "tools/call" => {
             // An unknown or missing tool name is a protocol error; anything

@@ -228,9 +228,18 @@ Use `add_annotation(path: "<absolute-path>", quote: "<verbatim text>", note: "<o
 
 When you need the user to choose, add `kind: "decision"` and `options` (2 to 4 short choices, your recommendation first). The card gets a button per option, and their pick comes back as a reply. Act on it, then resolve the card. Use `kind: "risk"` for something that could break, lose data or be hard to undo. Both are pinned above the other comments.
 
+## Debrief a big task
+
+When a task took many steps and the user has to judge or act on the result, end it with `debrief` instead of a long summary in chat. It writes a one-page doc in `~/.glance/debriefs/`, opens it, and makes each decision a card. It refuses text that runs long, so cut to what matters rather than splitting it up.
+
+- Say what each claim rests on: `checked` only if you ran or read something that shows it.
+- Give each decision enough `context` for someone who has never seen the question.
+- In chat, give the outcome in a sentence or two and stop.
+- To change a debrief, call `debrief` again with `revise` set to its path. Don't edit the file.
+
 ## Etiquette
 
-- Your tools are `list_annotations`, `get_annotation`, `resolve_annotation`, `reply_annotation`, `add_annotation`. Annotations you create show as yours.
+- Your tools are `list_annotations`, `get_annotation`, `resolve_annotation`, `reply_annotation`, `add_annotation`, `debrief`. Annotations you create show as yours.
 - Resolve a comment only after you actually addressed it. One resolve per comment, always with a `note`.
 - Replies belong on the card, not in chat. Keep them to a line or two.
 "#

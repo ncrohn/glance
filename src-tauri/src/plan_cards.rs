@@ -19,8 +19,8 @@ pub const DECISIONS_HEADING: &str = "Decisions for you";
 pub const RISKS_HEADING: &str = "Risks";
 pub const REPLIES_HEADING: &str = "Replies to your comments";
 const MAX_PER_KIND: usize = 5;
-const MAX_OPTIONS: usize = 4;
-const RECOMMENDED: &str = "(recommended)";
+pub const MAX_OPTIONS: usize = 4;
+pub const RECOMMENDED: &str = "(recommended)";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlanCard {
@@ -117,8 +117,12 @@ fn add_option(options: &mut Vec<String>, text: &str) {
     options.insert(if marked.is_some() { 0 } else { options.len() }, text.to_string());
 }
 
+fn is_from(a: &Annotation, source: &str) -> bool {
+    a.extra.get("source").and_then(|v| v.as_str()) == Some(source)
+}
+
 pub fn is_from_plan(a: &Annotation) -> bool {
-    a.extra.get("source").and_then(|v| v.as_str()) == Some("plan")
+    is_from(a, "plan")
 }
 
 /// Make the store's plan cards match `cards`. A card the plan no longer lists
@@ -127,8 +131,14 @@ pub fn is_from_plan(a: &Annotation) -> bool {
 /// stays resolved. The question is matched on the card's quote as well as its
 /// note, which the user can edit. The user's comments and Claude's other cards are left alone.
 pub fn sync(store: &mut AnnotationStore, cards: &[PlanCard], now: &str) {
+    sync_from(store, "plan", cards, now);
+}
+
+/// [`sync`] for the cards of any doc that declares them the way a plan does.
+/// `source` marks which cards are its own.
+pub fn sync_from(store: &mut AnnotationStore, source: &str, cards: &[PlanCard], now: &str) {
     let matches = |a: &Annotation, c: &PlanCard| a.kind.as_deref() == Some(c.kind) && (a.quote == c.text || a.note == c.text);
-    for a in store.annotations.iter_mut().filter(|a| is_from_plan(a) && a.status == "open") {
+    for a in store.annotations.iter_mut().filter(|a| is_from(a, source) && a.status == "open") {
         match cards.iter().find(|c| matches(a, c)) {
             Some(c) => {
                 if a.quote != c.text {
@@ -150,12 +160,12 @@ pub fn sync(store: &mut AnnotationStore, cards: &[PlanCard], now: &str) {
         let settled = store
             .annotations
             .iter()
-            .any(|a| is_from_plan(a) && matches(a, c) && (a.status == "open" || a.resolved_by.as_deref() == Some("user")));
+            .any(|a| is_from(a, source) && matches(a, c) && (a.status == "open" || a.resolved_by.as_deref() == Some("user")));
         if settled {
             continue;
         }
         let mut extra = serde_json::Map::new();
-        extra.insert("source".into(), "plan".into());
+        extra.insert("source".into(), source.into());
         push_annotation(
             store,
             Annotation {
