@@ -389,7 +389,9 @@ pub fn add_annotation(doc_path: String, annotation: Annotation) -> Result<(), St
     // An Undo re-add keeps its number and isn't a new comment.
     let new_user_comment = annotation.author == "user" && annotation.number == 0;
     let number = mutate_store(&doc_path, move |s| {
-        push_annotation(s, annotation.clone());
+        if !s.annotations.iter().any(|a| a.id == annotation.id) {
+            push_annotation(s, annotation.clone());
+        }
         s.annotations.last().map(|a| a.number)
     })?;
     if new_user_comment {
@@ -929,6 +931,19 @@ mod tests {
         assert_eq!(a.replies[0], Reply { author: "claude".into(), text: "Cut the cap to 5 min".into(), created_at: "2026-09-01T00:00:00Z".into() });
         assert_eq!(a.replies[1].author, "user");
         assert_eq!(a.status, "open");
+    }
+
+    #[test]
+    #[serial]
+    fn adding_an_annotation_that_is_already_there_changes_nothing() {
+        let home = std::env::temp_dir().join("glance-test-add-twice");
+        let _ = std::fs::remove_dir_all(&home);
+        std::env::set_var("HOME", &home);
+        add_annotation("/x/twice.md".into(), ann("a")).unwrap();
+        add_reply("/x/twice.md".into(), "a".into(), "hi".into()).unwrap();
+        add_annotation("/x/twice.md".into(), ann("a")).unwrap();
+        let store = read_store("/x/twice.md").unwrap();
+        assert_eq!((store.annotations.len(), store.annotations[0].replies.len()), (1, 1));
     }
 
     #[test]

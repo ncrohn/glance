@@ -2,7 +2,7 @@
 // anchored annotations on a markdown file: read, reply, resolve (with a note),
 // and add its own pointers.
 
-use glance_lib::anchor::{resolve_anchor, Annotation, LineHint, Reply};
+use glance_lib::anchor::{resolve_anchor, Annotation, LineHint, Reply, Resolution};
 use glance_lib::annotations::{
     adopt_alias_store, apply_reply, has_annotations, mutate_store_with_key, now_iso8601, push_annotation, read_store_with_key,
     store_dir, unique_id, AnnotationStore,
@@ -210,9 +210,13 @@ fn anchor_new(a: &mut Annotation, text: &str, has_hint: bool) -> Result<(), Stri
 /// on the same text, and of those whose text has since been rewritten.
 fn push_claude(store: &mut AnnotationStore, mut a: Annotation, text: &str) -> Annotation {
     if a.is_unanswered_reason() {
+        let line = resolve_anchor(text, &a).start_line;
         store.annotations.retain(|b| {
-            let stale = || b.quote == a.quote && b.line_hint == a.line_hint || matches!(resolve_anchor(text, b).anchor.as_str(), "drifted" | "orphaned");
-            !(b.status == "open" && b.is_unanswered_reason() && stale())
+            if b.status != "open" || !b.is_unanswered_reason() {
+                return true;
+            }
+            let at = resolve_anchor(text, b);
+            !(matches!(at.anchor.as_str(), "drifted" | "orphaned") || b.quote == a.quote && at.start_line == line)
         });
     }
     while store.annotations.iter().any(|b| b.id == a.id) {
@@ -1670,6 +1674,39 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
+    fn a_reason_lands_on_the_copy_its_comment_was_about() {
+        let home = std::env::temp_dir().join("glance-test-mcp-reason-copies");
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("HOME", &home);
+        let path = home.join("d.md");
+        std::fs::write(&path, "Retry once.\n\na\n\nRetry once.\n\nb\n\nRetry once.\n").unwrap();
+        let doc = path.to_string_lossy().into_owned();
+        for (id, line) in [("c5", 5), ("c9", 9)] {
+            let c = Annotation { line_hint: LineHint { start: line, end: line }, ..ann(id, "Retry forever.", "open") };
+            mutate_store(&doc, |s| push_annotation(s, c.clone())).unwrap();
+            call_in(&home, "resolve_annotation", &json!({ "path": doc, "id": id, "note": id, "changed": "Retry once." })).unwrap();
+        }
+        let reasons = || {
+            let text = std::fs::read_to_string(&path).unwrap();
+            let all = read_store(&doc).unwrap().annotations;
+            all.iter().filter(|a| a.kind.is_some()).map(|a| (a.note.clone(), resolve_anchor(&text, a).start_line.unwrap())).collect::<Vec<_>>()
+        };
+        assert_eq!(reasons(), [("c5".to_string(), 5), ("c9".to_string(), 9)]);
+
+        // Explaining the same text again replaces its reason, though its line moved.
+        std::fs::write(&path, "new\n\nnew\n\nCap at 10.\n").unwrap();
+        mutate_store(&doc, |s| {
+            s.annotations.clear();
+            push_annotation(s, Annotation { kind: Some("change".into()), author: "claude".into(), ..ann("old", "Cap at 10.", "open") });
+        })
+        .unwrap();
+        call_in(&home, "add_annotation", &json!({ "path": doc, "quote": "Cap at 10.", "note": "again", "kind": "change" })).unwrap();
+        assert_eq!(reasons(), [("again".to_string(), 5)]);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn damaged_store_errors_on_every_tool_and_is_left_alone() {
         let home = std::env::temp_dir().join("glance-test-mcp-damaged");
         let _ = std::fs::remove_dir_all(&home);
@@ -2600,7 +2637,13 @@ fn call_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, Str
                 Some(quote) => {
                     let why = note.map(str::trim).filter(|n| !n.is_empty()).ok_or("'changed' needs a 'note' saying what you changed")?;
                     let text = read_doc(path)?;
-                    let mut a = Annotation { kind: Some("change".into()), ..claude_annotation(path, quote, why, "", "", None) };
+                    // The new text may appear more than once: take the copy by the comment.
+                    let store = read_store_with_key(spelled, path)?;
+                    let near = store.annotations.iter().find(|c| c.id == id).map(|c| match resolve_anchor(&text, c) {
+                        Resolution { start_line: Some(start), end_line: Some(end), .. } => LineHint { start, end },
+                        _ => c.line_hint.clone(),
+                    });
+                    let mut a = Annotation { kind: Some("change".into()), ..claude_annotation(path, quote, why, "", "", near) };
                     a.extra.insert("answers".into(), id.into());
                     anchor_new(&mut a, &text, false).map_err(|_| "'changed' was not found in the file, so nothing was resolved. Pass text copied from the file as it is after your edit.")?;
                     Some((a, text))

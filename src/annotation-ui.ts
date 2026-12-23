@@ -82,17 +82,19 @@ function byCreatedThenId(x: Annotation, y: Annotation): number {
  *  document order (unresolved lines last); orphaned is newest first;
  *  resolved is most recently resolved first (createdAt when resolvedAt is
  *  missing, as on stores written before it existed). Reasons for changes are
- *  in document order, and drop out once the text they explain is gone. */
+ *  in document order, and drop out once the text they explain is gone, unless
+ *  the user is `replying` to one. */
 export function groupAnnotations(
   list: Annotation[],
   resolutions: Record<string, Resolution>,
+  replying: { has(id: string): boolean } = new Set<string>(),
 ): Grouped {
   const g: Grouped = { open: [], reasons: [], resolved: [], orphaned: [] };
   for (const a of list) {
     if (a.status === "resolved") { g.resolved.push(a); continue; }
     if (isUnansweredReason(a)) {
       const anchor = resolutions[a.id]?.anchor;
-      if (anchor !== "drifted" && anchor !== "orphaned") g.reasons.push(a);
+      if ((anchor !== "drifted" && anchor !== "orphaned") || replying.has(a.id)) g.reasons.push(a);
       continue;
     }
     if (resolutions[a.id]?.anchor === "orphaned" || a.status === "orphaned") {
@@ -131,8 +133,9 @@ export function promptFor(a: Annotation, list: Annotation[]): Prompt | null {
   if (!asked) return null;
   const picked = pickedOption(asked);
   if (picked != null) return { label: `Your pick on ${asked.number}`, text: picked };
-  const said = asked.author === "user" ? asked.note : (asked.replies ?? []).filter((r) => r.author === "user").pop()?.text;
-  return said ? { label: `Your comment ${asked.number}`, text: said } : null;
+  const reply = (asked.replies ?? []).filter((r) => r.author === "user").pop();
+  if (reply) return { label: `Your reply on ${asked.number}`, text: reply.text };
+  return asked.author === "user" ? { label: `Your comment ${asked.number}`, text: asked.note } : null;
 }
 
 export type RailPref = "open" | "collapsed";
@@ -225,6 +228,11 @@ export interface RailOpts {
 // rail, so an open box is put back from here until it is sent or cancelled.
 const replyDrafts = new Map<string, string>();
 
+/** Whether the user has a reply box open on this annotation. */
+export function hasReplyDraft(id: string): boolean {
+  return replyDrafts.has(id);
+}
+
 /** Render the annotations rail into `host`. */
 export function renderRail(
   host: HTMLElement,
@@ -250,9 +258,8 @@ export function renderRail(
   );
   let typingCardShown = false;
   host.innerHTML = "";
-  const g = groupAnnotations(list, resolutions);
-  const total = list.length;
-  if (total === 0) { host.classList.add("empty"); return; }
+  const g = groupAnnotations(list, resolutions, replyDrafts);
+  if (!g.open.length && !g.reasons.length && !g.orphaned.length && !g.resolved.length) { host.classList.add("empty"); return; }
   host.classList.remove("empty");
 
   const collapsed = opts.pref === "collapsed";
@@ -495,17 +502,20 @@ export function applyHighlights(
     }
     placeGutterMarker(renderedEl, marks[0] ?? block, marker, id, r.anchor, a.author, placed, onActivate);
   }
+  layoutGutterLanes(renderedEl, placed);
   // Reasons get a gutter mark only: the change itself is already tinted.
+  const taken = placed.map((p) => p.top);
   for (const a of groupAnnotations(annotations, resolutions).reasons) {
     const r = resolutions[a.id];
     const block = r?.startLine != null ? blockAtLine(renderedEl, r.startLine) : null;
     if (!block) continue;
-    const chip = placeGutterMarker(renderedEl, block, { number: a.number, color: "var(--accent)" }, a.id, r.anchor, a.author, placed, onActivate);
+    const chip = gutterChip("why", "var(--accent)", a.id, onActivate);
     chip.classList.add("reason");
-    chip.textContent = "why";
     chip.title = a.note;
+    renderedEl.appendChild(chip);
+    markerAnchors.set(chip, block);
+    placeReasonChip(chip, topWithin(renderedEl, block), taken);
   }
-  layoutGutterLanes(renderedEl, placed);
 }
 
 // Undo a previous pass (defensive — the view is normally re-rendered fresh).
@@ -517,8 +527,8 @@ function clearHighlights(renderedEl: HTMLElement): void {
   renderedEl.querySelectorAll(".anno-gutter-marker").forEach((m) => m.remove());
 }
 
-// The innermost [data-sourceline] block whose source range covers `line`.
-function blockAtLine(renderedEl: HTMLElement, line: number): HTMLElement | null {
+/** The innermost [data-sourceline] block whose source range covers `line`. */
+export function blockAtLine(renderedEl: HTMLElement, line: number): HTMLElement | null {
   let best: HTMLElement | null = null;
   let bestSpan = Infinity;
   renderedEl.querySelectorAll<HTMLElement>("[data-sourceline]").forEach((el) => {
@@ -615,21 +625,37 @@ function placeGutterMarker(
   author: Annotation["author"],
   placed: PlacedMarker[],
   onActivate?: (id: string) => void,
-): HTMLElement {
+): void {
   const top = topWithin(renderedEl, anchorEl);
   const lane = laneFor(top, placed);
 
-  const chip = el("span", "anno-gutter-marker", markerLabel(marker.number));
+  const chip = gutterChip(markerLabel(marker.number), marker.color, id, onActivate);
   if (anchor === "drifted") chip.classList.add("drifted");
   if (author === "claude") chip.classList.add("by-claude");
-  chip.dataset.annotationId = id;
-  chip.style.setProperty("--anno-color", marker.color);
   chip.style.top = `${top}px`;
-  chip.onclick = (e) => { e.stopPropagation(); onActivate?.(id); };
   renderedEl.appendChild(chip);
   markerAnchors.set(chip, anchorEl);
   placed.push({ top, lane, chip });
+}
+
+function gutterChip(label: string, color: string, id: string, onActivate?: (id: string) => void): HTMLElement {
+  const chip = el("span", "anno-gutter-marker", label);
+  chip.dataset.annotationId = id;
+  chip.style.setProperty("--anno-color", color);
+  chip.onclick = (e) => { e.stopPropagation(); onActivate?.(id); };
   return chip;
+}
+
+const REASON_DROP = 11; // centers a chip on its block's first line
+const REASON_STEP = 20;
+
+// The gutter is too narrow for a "why" chip beside another marker, so it sits
+// below any it would touch. `taken` holds the tops already in use.
+function placeReasonChip(chip: HTMLElement, blockTop: number, taken: number[]): void {
+  let top = blockTop + REASON_DROP;
+  for (const t of [...taken].sort((a, b) => a - b)) if (Math.abs(t - top) < REASON_STEP) top = t + REASON_STEP;
+  taken.push(top);
+  chip.style.top = `${top}px`;
 }
 
 // Each marker's anchor, so `relayoutGutterMarkers` can re-measure without
@@ -653,7 +679,7 @@ function laneFor(top: number, placed: PlacedMarker[]): number {
  *  measured at render, so they go stale whenever the layout moves. */
 export function relayoutGutterMarkers(renderedEl: HTMLElement): void {
   const placed: PlacedMarker[] = [];
-  renderedEl.querySelectorAll<HTMLElement>(".anno-gutter-marker").forEach((chip) => {
+  renderedEl.querySelectorAll<HTMLElement>(".anno-gutter-marker:not(.reason)").forEach((chip) => {
     const anchorEl = markerAnchors.get(chip);
     if (!anchorEl?.isConnected) return;
     const top = topWithin(renderedEl, anchorEl);
@@ -661,6 +687,11 @@ export function relayoutGutterMarkers(renderedEl: HTMLElement): void {
     placed.push({ top, lane: laneFor(top, placed), chip });
   });
   layoutGutterLanes(renderedEl, placed);
+  const taken = placed.map((p) => p.top);
+  renderedEl.querySelectorAll<HTMLElement>(".anno-gutter-marker.reason").forEach((chip) => {
+    const block = markerAnchors.get(chip);
+    if (block?.isConnected) placeReasonChip(chip, topWithin(renderedEl, block), taken);
+  });
 }
 
 /** Left offset of each lane on a row of `count` markers. Lanes start 14px in

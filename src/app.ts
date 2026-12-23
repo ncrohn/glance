@@ -40,7 +40,7 @@ import {
   renderRail, applyHighlights, mountSelectionToolbar, assignMarkers, markerColor, linkAnnotationHovers, pulseBlock,
   focusRailCard, parseRailPref,
 } from "./annotation-ui";
-import { annotationIdSelector, groupAnnotations } from "./annotation-ui";
+import { annotationIdSelector, blockAtLine, groupAnnotations, hasReplyDraft } from "./annotation-ui";
 import { relayoutGutterMarkers } from "./annotation-ui";
 import { mountBlockEditor, mountEditor, type BlockEditorHandle, type EditorHandle } from "./editor";
 import { appendTarget, caretInSource, fenceBody, sliceLines, spliceLines, splicedCount, trimBlankTail } from "./block-edit";
@@ -183,9 +183,13 @@ async function loadAnnotations(absPath: string): Promise<void> {
     showToast(`Couldn't load comments for ${basename(absPath)}. ${err}`, { ms: ERROR_TOAST_MS });
     return;
   }
-  const next = store.annotations;
   const before = state.docs.find((d) => d.absPath === absPath);
   if (!before) return; // closed while the read was in flight
+  // Claude drops a reason once its text is rewritten, but not one being answered.
+  const answering = before.annotations.filter((a) =>
+    a.status === "open" && isUnansweredReason(a) && hasReplyDraft(a.id) && !store.annotations.some((b) => b.id === a.id));
+  for (const a of answering) void addStoredAnnotation(absPath, a).catch(() => {});
+  const next = [...store.annotations, ...answering];
   const prev = annotationsLoaded.has(absPath) ? before.annotations : next;
   annotationsLoaded.add(absPath);
   state = setDocAnnotations(state, absPath, next);
@@ -470,7 +474,7 @@ function renderRailFor(): void {
       const r = doc.resolutions[a.id];
       if (r?.startLine == null) return;
       const node = document.querySelector(`mark.anno-highlight${annotationIdSelector(a.id)}`)
-        ?? document.querySelector(`[data-sourceline="${r.startLine}"]`);
+        ?? (renderedView && blockAtLine(renderedView, r.startLine));
       node?.scrollIntoView({ behavior: "smooth", block: "center" });
       pulseBlock(node);
     },
@@ -508,7 +512,9 @@ function renderRailFor(): void {
       const reply = { author: "user" as const, text, createdAt: new Date().toISOString() };
       state = setDocAnnotations(state, doc.absPath, appendReply(cur, a.id, reply));
       render();
-      void persistComments(doc.absPath, cur, addStoredReply(doc.absPath, a.id, text)).then((ok) => { if (ok) checkWake(doc.absPath); });
+      // Claude may have just dropped this reason; adding it again is a no-op if not.
+      const kept = isUnansweredReason(a) ? addStoredAnnotation(doc.absPath, a) : Promise.resolve();
+      void persistComments(doc.absPath, cur, kept.then(() => addStoredReply(doc.absPath, a.id, text))).then((ok) => { if (ok) checkWake(doc.absPath); });
     },
     onRemove: (a) => {
       // Optimistic local remove (fresh from state), then the locked server-side

@@ -172,6 +172,28 @@ describe("reasons for changes", () => {
     expect(show([reason("r")], { r: at("r", 1, "drifted") }).querySelector(".note-card")).toBeNull();
   });
 
+  it("quotes the user's latest words when they followed up on their comment", () => {
+    const followed = { ...comment, replies: [{ author: "claude", text: "How low?", createdAt: "t" }, { author: "user", text: "Make it 5", createdAt: "t" }] } as Annotation;
+    expect(show([followed, reason("r", { answers: "c" })], { r: at("r", 1) }).querySelector(".note-prompt")!.textContent).toBe("Your reply on 1Make it 5");
+  });
+
+  it("hides the rail when the only reason's text is gone", () => {
+    expect(show([reason("r")], { r: at("r", 1, "drifted") }).classList.contains("empty")).toBe(true);
+    expect(show([reason("r")], { r: at("r", 1) }).classList.contains("empty")).toBe(false);
+  });
+
+  it("stacks why chips below other markers on the same block", () => {
+    const view = document.createElement("div");
+    view.innerHTML = '<p data-sourceline="1">ten records</p>';
+    const list = [{ ...comment, status: "open", quote: "ten" } as Annotation, reason("r1"), reason("r2")];
+    const res = { c: at("c", 1), r1: at("r1", 1), r2: at("r2", 1) } as Record<string, never>;
+    applyHighlights(view, list, res, assignMarkers(list, res));
+    const tops = () => Array.from(view.querySelectorAll<HTMLElement>(".anno-gutter-marker")).map((c) => parseFloat(c.style.top));
+    expect(tops()).toEqual([0, 20, 40]);
+    relayoutGutterMarkers(view);
+    expect(tops()).toEqual([0, 20, 40]);
+  });
+
   it("puts a why chip beside the change and leaves its text unmarked", () => {
     const view = document.createElement("div");
     view.innerHTML = '<p data-sourceline="1">ten records</p>';

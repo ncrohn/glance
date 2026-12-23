@@ -1542,7 +1542,7 @@ body.sidebar-mode #rail:not(.collapsed) {
 }
 /* Why Claude made a change, just outside the change's own bar. */
 .anno-gutter-marker.reason {
-  width: 26px; height: 18px; margin: 11px 0 0 -8px; border-radius: 4px;
+  left: 6px; width: 26px; height: 18px; border-radius: 4px;
   border: 1px solid var(--accent-line); background: var(--bg); box-shadow: none;
   font-size: 10px; font-weight: 500; color: var(--accent);
 }
