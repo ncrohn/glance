@@ -1,9 +1,11 @@
+import type { PlanDecision } from "./plan-review";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl, openPath as openWithDefaultApp, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Menu } from "@tauri-apps/api/menu";
 import type { Annotation, AnnotationPatch, AnnotationStore, Resolution } from "./annotations";
+import type { Recovery } from "./recovery";
 import { LATEST_RELEASE_URL } from "./update-check";
 import { check } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -59,6 +61,22 @@ export function setDocUnsaved(path: string, unsaved: boolean): Promise<void> {
   return invoke<void>("set_doc_unsaved", { path, unsaved });
 }
 
+// Recovery copies of unsaved edits (recovery.rs), for exits that skip Glance's
+// own unsaved prompt.
+export function readRecovery(path: string): Promise<Recovery | null> {
+  return invoke<Recovery | null>("read_recovery", { path });
+}
+export function writeRecovery(path: string, text: string, base: string): Promise<void> {
+  return invoke<void>("write_recovery", { path, text, base });
+}
+export function clearRecovery(path: string): Promise<void> {
+  return invoke<void>("clear_recovery", { path });
+}
+/** Paths of every doc that has a recovery copy. */
+export function listRecoveries(): Promise<string[]> {
+  return invoke<string[]>("list_recoveries");
+}
+
 // The user opened a doc by hand, so no Claude session owns it any more.
 export function releaseDocOwner(path: string): Promise<void> {
   return invoke<void>("release_doc_owner", { path });
@@ -69,6 +87,17 @@ export function releaseDocOwner(path: string): Promise<void> {
 export type WakeStatus = "listening" | "not_listening" | "unowned" | "off";
 export function wakeStatus(path: string): Promise<WakeStatus> {
   return invoke<WakeStatus>("wake_status", { path });
+}
+
+// The token of the Claude session waiting for an answer on this plan, or null.
+// Asking also tells that session its plan is on screen.
+export function planReview(path: string): Promise<string | null> {
+  return invoke<string | null>("plan_review", { path });
+}
+
+// Answer the session waiting under `token`. Rejects when it has stopped waiting.
+export function decidePlan(path: string, token: string, decision: PlanDecision): Promise<void> {
+  return invoke<void>("decide_plan", { path, token, decision });
 }
 
 // Copy an open document's name, path, folder or a markdown link to it. Rust

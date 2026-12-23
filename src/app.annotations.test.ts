@@ -34,10 +34,11 @@ const on = (name: string) => async (cb: Handler) => { env.handlers.set(name, cb)
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 
 vi.mock("./ipc", () => ({
+  readRecovery: async () => null, writeRecovery: async () => {}, clearRecovery: async () => {}, listRecoveries: async () => [],
   appVersion: async () => "0.0.0-test",
   openExternal: async () => {}, openFileExternal: async () => {},
   localFileUrl: (p: string) => p, resolveWikilink: async () => null,
-  setShowInFinderEnabled: async () => {}, setDocUnsaved: async () => {}, wakeStatus: async (p: string) => { env.wakeAsked.push(p); return env.wake; }, releaseDocOwner: async () => {}, revealInFinder: async () => {},
+  setShowInFinderEnabled: async () => {}, setDocUnsaved: async () => {}, wakeStatus: async (p: string) => { env.wakeAsked.push(p); return env.wake; }, planReview: async () => null, decidePlan: async () => {}, releaseDocOwner: async () => {}, revealInFinder: async () => {},
   readFile: async (p: string) => {
     if (!env.fs.has(p)) throw new Error("No such file or directory (os error 2)");
     return env.fs.get(p)!;

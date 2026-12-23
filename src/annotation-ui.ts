@@ -1,4 +1,4 @@
-import type { AnchorKind, Annotation, Reply, Resolution } from "./annotations";
+import { lastAuthor, pickedOption, type AnchorKind, type Annotation, type Reply, type Resolution } from "./annotations";
 import { locateQuote } from "./annotation-highlight";
 import { toVisible } from "./markdown-visible";
 
@@ -127,6 +127,8 @@ export interface CardModel {
   anchor: AnchorKind | "none";
   author: Annotation["author"];
   tag: string | null;
+  kind: Annotation["kind"] | null;
+  options: { text: string; recommended: boolean; picked: boolean }[];
   note: string;
   quote: string;
   replies: Reply[];
@@ -146,6 +148,10 @@ export function cardModel(
   const done = a.status === "resolved";
   const orphaned = anchor === "orphaned" || a.status === "orphaned";
   const tag = done ? null : anchor === "drifted" ? "moved" : orphaned ? "not found" : null;
+  const picked = pickedOption(a);
+  const all = a.replies ?? [];
+  // A pick shows as the pressed option, so its reply would only repeat it.
+  const replies = picked != null && all[all.length - 1].text === picked && lastAuthor(a) === "user" ? all.slice(0, -1) : all;
   const collapsed = a.quote.replace(/\s+/g, " ").trim();
   const quote = collapsed.length > QUOTE_MAX ? collapsed.slice(0, QUOTE_MAX).trimEnd() + "…" : collapsed;
   return {
@@ -155,9 +161,11 @@ export function cardModel(
     anchor,
     author: a.author,
     tag,
+    kind: a.kind ?? null,
+    options: (a.options ?? []).map((text, i) => ({ text, recommended: i === 0, picked: text === picked })),
     note: a.note,
     quote,
-    replies: a.replies ?? [],
+    replies,
     done,
   };
 }
@@ -187,6 +195,8 @@ export interface RailOpts {
   onToggleResolved: () => void;
   /** The rail opened the Resolved section itself, to keep a reply being typed in view. */
   onRevealResolved: () => void;
+  /** Decisions whose options can't be picked now: Claude isn't waiting for an answer. */
+  closedCards?: ReadonlySet<string>;
 }
 
 // Annotation id → the text in its open reply box. Every render rebuilds the
@@ -246,6 +256,7 @@ export function renderRail(
       const card = el("div", `note-card ${cls}`);
       if (m.anchor === "drifted") card.classList.add("drifted");
       if (m.author === "claude") card.classList.add("by-claude");
+      if (m.kind) card.classList.add(`kind-${m.kind}`);
       card.dataset.annotationId = a.id;
       if (m.color) card.style.setProperty("--anno-color", m.color);
 
@@ -330,11 +341,26 @@ export function renderRail(
       head.appendChild(actions);
       card.appendChild(head);
 
-      const noteEl = el("div", "note-text", m.note);
+      const noteEl = el("div", "note-text", m.kind ? toVisible(m.note) : m.note);
       card.appendChild(noteEl);
+      if (m.kind === "decision" && m.options.length) {
+        const options = el("div", "note-options");
+        options.setAttribute("role", "group");
+        options.setAttribute("aria-label", m.note);
+        for (const o of m.options) {
+          const btn = el("button", "note-option", toVisible(o.text));
+          btn.setAttribute("aria-pressed", String(o.picked));
+          if (o.recommended) btn.appendChild(el("span", "note-option-hint", "Recommended"));
+          btn.disabled = m.done || !!opts.closedCards?.has(a.id);
+          if (btn.disabled && !m.done) btn.title = "Claude isn't waiting for an answer on this plan";
+          btn.onclick = (ev) => { ev.stopPropagation(); if (!o.picked) handlers.onReply(a, o.text); };
+          options.appendChild(btn);
+        }
+        card.appendChild(options);
+      }
       const drafting = replyDrafts.has(a.id);
       if (m.replies.length || !m.done || drafting) card.appendChild(replies);
-      if (m.quote) card.appendChild(el("div", "note-quote", m.quote));
+      if (m.quote && a.quote !== a.note) card.appendChild(el("div", "note-quote", m.quote));
       card.onclick = () => handlers.onScrollTo(a);
       host.appendChild(card);
       if (drafting) {
@@ -359,7 +385,10 @@ export function renderRail(
     }
   };
 
-  section("Open", g.open, "open");
+  // Pinned so a skim of a long document still meets them first.
+  section("Decisions", g.open.filter((a) => a.kind === "decision"), "open");
+  section("Risks", g.open.filter((a) => a.kind === "risk"), "open");
+  section("Open", g.open.filter((a) => !a.kind), "open");
   section("Orphaned", g.orphaned, "orphaned");
 
   if (g.resolved.length) {
