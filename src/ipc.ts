@@ -1,3 +1,4 @@
+import type { PlanDecision } from "./plan-review";
 import { invoke, convertFileSrc } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { openUrl, openPath as openWithDefaultApp, revealItemInDir } from "@tauri-apps/plugin-opener";
@@ -86,6 +87,17 @@ export function releaseDocOwner(path: string): Promise<void> {
 export type WakeStatus = "listening" | "not_listening" | "unowned" | "off";
 export function wakeStatus(path: string): Promise<WakeStatus> {
   return invoke<WakeStatus>("wake_status", { path });
+}
+
+// The token of the Claude session waiting for an answer on this plan, or null.
+// Asking also tells that session its plan is on screen.
+export function planReview(path: string): Promise<string | null> {
+  return invoke<string | null>("plan_review", { path });
+}
+
+// Answer the session waiting under `token`. Rejects when it has stopped waiting.
+export function decidePlan(path: string, token: string, decision: PlanDecision): Promise<void> {
+  return invoke<void>("decide_plan", { path, token, decision });
 }
 
 // Copy an open document's name, path, folder or a markdown link to it. Rust

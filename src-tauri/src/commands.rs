@@ -148,6 +148,31 @@ pub fn set_doc_unsaved(path: String, unsaved: bool, docs: tauri::State<OpenDocs>
     crate::wake::set_unsaved(&path, unsaved)
 }
 
+/// The token of the Claude Code session waiting for an answer on this plan, or
+/// `None`. Asking is what tells the session its plan is on screen.
+#[tauri::command]
+pub fn plan_review(path: String, docs: tauri::State<OpenDocs>) -> Option<String> {
+    let base = crate::wake::glance_dir().filter(|_| docs.contains(&path))?;
+    let token = crate::plan::pending_in(&base, &path, crate::wake::pid_alive)?;
+    let _ = crate::plan::ack_in(&base, &path, &token);
+    Some(token)
+}
+
+/// Answer the session waiting on this plan under `token`.
+#[tauri::command]
+pub fn decide_plan(
+    path: String,
+    token: String,
+    decision: crate::plan::Decision,
+    docs: tauri::State<OpenDocs>,
+) -> Result<(), String> {
+    if !docs.contains(&path) {
+        return Err(format!("Glance can only answer for plans it has open: {path}"));
+    }
+    let base = crate::wake::glance_dir().ok_or("Could not determine $HOME")?;
+    crate::plan::decide_in(&base, &path, &token, decision, crate::wake::pid_alive)
+}
+
 /// The path the frontend keys tabs on: see `cli::canonical`.
 #[tauri::command]
 pub fn canonicalize_path(path: String) -> String {

@@ -33,6 +33,12 @@ const env = {
   finder: false,
   wake: "unowned" as string,
   wakeAsked: [] as string[],
+  plans: new Map<string, string>(),
+  answers: [] as string[][],
+  lingering: false,
+  holdPlanReview: null as Promise<void> | null,
+  answerFails: false,
+  replyGate: null as Promise<void> | null,
 };
 
 function resetEnv(): void {
@@ -59,6 +65,12 @@ function resetEnv(): void {
   env.finder = false;
   env.wake = "unowned";
   env.wakeAsked = [];
+  env.plans = new Map();
+  env.answers = [];
+  env.lingering = false;
+  env.holdPlanReview = null;
+  env.answerFails = false;
+  env.replyGate = null;
   env.version = "0.0.0-test";
 }
 
@@ -75,7 +87,12 @@ vi.mock("./ipc", () => ({
   appVersion: async () => env.version,
   openExternal: async () => {}, openFileExternal: async () => {},
   localFileUrl: (p: string) => p, resolveWikilink: async () => null,
-  setShowInFinderEnabled: async (on: boolean) => { env.finder = on; }, setDocUnsaved: async (p: string, u: boolean) => { env.unsaved.set(p, u); }, releaseDocOwner: async (p: string) => { env.released.push(p); }, wakeStatus: async (p: string) => { env.wakeAsked.push(p); return env.wake; }, revealInFinder: async () => {},
+  setShowInFinderEnabled: async (on: boolean) => { env.finder = on; }, setDocUnsaved: async (p: string, u: boolean) => { env.unsaved.set(p, u); }, planReview: async (p: string) => { await env.holdPlanReview; return env.plans.get(p) ?? null; },
+  decidePlan: async (p: string, token: string, decision: string) => {
+    if (env.answerFails) throw "Claude is no longer waiting on this plan.";
+    env.answers.push([p, token, decision, env.fs.get(p)!]);
+    if (!env.lingering) env.plans.delete(p);
+  }, releaseDocOwner: async (p: string) => { env.released.push(p); }, wakeStatus: async (p: string) => { env.wakeAsked.push(p); return env.wake; }, revealInFinder: async () => {},
   readFile: async (p: string) => {
     await env.readGates.get(p);
     if (env.unreadable.has(p)) throw new Error("stream did not contain valid UTF-8");
@@ -99,7 +116,14 @@ vi.mock("./ipc", () => ({
     return { docPath: p, annotations: env.annotations.get(p) ?? [] };
   },
   addStoredAnnotation: storeOp, removeStoredAnnotation: storeOp,
-  updateStoredAnnotation: storeOp, addStoredReply: storeOp,
+  updateStoredAnnotation: storeOp, addStoredReply: async (p: string, id: string, text: string) => {
+    await env.replyGate;
+    await storeOp();
+    env.annotations.set(p, (env.annotations.get(p) ?? []).map((a) => {
+      const c = a as { id: string; replies?: unknown[] };
+      return c.id === id ? { ...c, replies: [...(c.replies ?? []), { author: "user", text, createdAt: "t" }] } : a;
+    }) as never);
+  },
   resolveAnchors: async (text: string) => { env.resolved.push(text); return []; },
   ensureAnnotationStore: async (p: string) => { await env.storeGate; return "/store" + p; },
   watchAnnotations: async (s: string) => { env.watched.push(s); }, onAnnotationsChanged: on("annotations-changed"),
@@ -308,6 +332,189 @@ describe("unsaved edits on close and quit", () => {
     await type("FOUR ");
     await emit("menu-save");
     expect(notice()).toBe(null);
+  });
+
+  describe("plan review", () => {
+    const bar = () => document.querySelector("#plan-bar");
+    const answer = async (label: string) => {
+      const btn = Array.from(bar()!.querySelectorAll("button")).find((b) => b.textContent === label)!;
+      btn.click();
+      await flush();
+    };
+    const toast = () => document.querySelector(".toast-text")?.textContent ?? "";
+
+    async function bootWithPlan() {
+      env.fs.set("/plan.md", "Use Redis.\n");
+      env.fs.set("/b.md", "other\n");
+      env.plans.set("/plan.md", "t1");
+      env.launch = ["/b.md", "/plan.md"];
+      await boot();
+    }
+
+    it("shows the bar only on the waiting plan, and Approve saves edits before answering", async () => {
+      await bootWithPlan();
+      expect(bar()?.textContent).toContain("Claude is waiting on this plan.");
+      document.querySelector<HTMLElement>('#tabs .tab[data-id="/b.md"]')!.click();
+      await flush();
+      expect(bar()).toBe(null);
+      await emit("open-file", "/plan.md");
+      await type("EDITED ");
+      await answer("Approve");
+      expect(env.answers).toEqual([["/plan.md", "t1", "approve", "EDITED Use Redis.\n"]]);
+      expect(bar()).toBe(null);
+      expect(toast()).toBe("Plan approved.");
+    });
+
+    it("won't send a plan back with nothing to act on, but will once it's edited", async () => {
+      await bootWithPlan();
+      await answer("Send back");
+      expect(env.answers).toEqual([]);
+      expect(toast()).toContain("Comment on the plan or edit it first");
+      await type("EDITED ");
+      await answer("Send back");
+      expect(env.answers.map((a) => a[2])).toEqual(["send_back"]);
+    });
+
+    it("a revised plan under the same path brings the bar back on the open tab", async () => {
+      await bootWithPlan();
+      await answer("Answer in Claude");
+      expect(env.answers.map((a) => a[2])).toEqual(["release"]);
+      expect(bar()).toBe(null);
+      env.plans.set("/plan.md", "t2");
+      await emit("open-file", "/plan.md");
+      await answer("Approve");
+      expect(env.answers[env.answers.length - 1].slice(1, 3)).toEqual(["t2", "approve"]);
+    });
+
+    it("closing the plan's tab hands the plan back to Claude", async () => {
+      await bootWithPlan();
+      await emit("close-active-tab");
+      expect(env.answers.map((a) => a[2])).toEqual(["release"]);
+      expect(tabs()).toEqual(["/b.md"]);
+      expect(bar()).toBe(null);
+    });
+
+    it("Answer in Claude saves the edits first", async () => {
+      await bootWithPlan();
+      await type("EDITED ");
+      await answer("Answer in Claude");
+      expect(env.answers).toEqual([["/plan.md", "t1", "release", "EDITED Use Redis.\n"]]);
+    });
+
+    it("closing the plan's tab with Don't Save hands it back without writing the edits", async () => {
+      await bootWithPlan();
+      await type("EDITED ");
+      await emit("close-active-tab");
+      await click("Don't Save");
+      expect(env.answers).toEqual([["/plan.md", "t1", "release", "Use Redis.\n"]]);
+      expect(env.writes).toEqual([]);
+    });
+
+    it("an answer the hook hasn't picked up yet doesn't bring the bar back", async () => {
+      await bootWithPlan();
+      env.lingering = true;
+      await answer("Approve");
+      await emit("open-file", "/plan.md");
+      expect(bar()).toBe(null);
+      env.plans.delete("/plan.md");
+      await emit("open-file", "/plan.md");
+      expect(toast()).toBe("Plan approved.");
+    });
+
+    it("a tab closed while the plan is still being looked up hands the plan back", async () => {
+      let go = () => {};
+      env.holdPlanReview = new Promise((r) => { go = r; });
+      await bootWithPlan();
+      await emit("close-active-tab");
+      expect(env.answers).toEqual([]);
+      go();
+      await flush();
+      expect(env.answers.map((a) => a.slice(0, 3))).toEqual([["/plan.md", "t1", "release"]]);
+    });
+
+    describe("with a decision to make", () => {
+      const card = {
+        id: "d", number: 1, quote: "Use Redis.", prefix: "", suffix: "", lineHint: { start: 1, end: 1 }, note: "Which store?",
+        status: "open", author: "claude", createdAt: "t", kind: "decision", options: ["Redis", "Postgres"], source: "plan",
+      };
+      const options = () => Array.from(document.querySelectorAll<HTMLButtonElement>(".note-option"));
+      const bootWithCard = async () => {
+        env.annotations.set("/plan.md", [card] as never);
+        await bootWithPlan();
+      };
+
+      it("Approve closes the card at once, and Claude resolving it doesn't cover the approval message", async () => {
+        await bootWithCard();
+        await answer("Approve");
+        expect(options().map((o) => o.disabled)).toEqual([true, true]);
+        expect(toast()).toContain("Claude will use its recommendation for 1 open decision.");
+        env.annotations.set("/plan.md", [{ ...card, status: "resolved", resolvedBy: "claude", replies: [{ author: "claude", text: "Going with Redis", createdAt: "t" }] }] as never);
+        await emit("annotations-changed", "/plan.md");
+        expect(toast()).toContain("Plan approved.");
+      });
+
+      it("takes picks only while Claude is waiting on the plan", async () => {
+        const disabled = () => options().map((o) => o.disabled);
+        await bootWithCard();
+        expect(disabled()).toEqual([false, false]);
+        await answer("Answer in Claude");
+        expect(disabled()).toEqual([true, true]);
+        env.plans.set("/plan.md", "t2");
+        await emit("open-file", "/plan.md");
+        expect(disabled()).toEqual([false, false]);
+        env.plans.delete("/plan.md");
+        await emit("open-file", "/plan.md");
+        expect(toast()).toContain("Claude stopped waiting");
+        expect(disabled()).toEqual([true, true]);
+      });
+
+      it("an approval that reaches nobody leaves the card open", async () => {
+        await bootWithCard();
+        env.answerFails = true;
+        await answer("Approve");
+        expect(options().map((o) => o.disabled)).toEqual([false, false]);
+      });
+
+      it("Approve waits for a pick that is still being saved", async () => {
+        await bootWithCard();
+        let save = () => {};
+        env.replyGate = new Promise((r) => { save = r; });
+        options()[1].click();
+        await answer("Approve");
+        expect(env.answers).toEqual([]);
+        save();
+        await flush();
+        expect(env.answers.map((a) => a[2])).toEqual(["approve"]);
+        expect(toast()).toContain("with 1 answer");
+      });
+
+      it("a pick that couldn't be saved stops the approval", async () => {
+        await bootWithCard();
+        let save = () => {};
+        env.replyGate = new Promise((r) => { save = r; });
+        options()[1].click();
+        await answer("Approve");
+        env.storeError = "disk full";
+        save();
+        await flush();
+        expect(env.answers).toEqual([]);
+        expect(toast()).toContain("Couldn't save the comment change");
+        expect(bar()).not.toBe(null);
+        expect(options().map((o) => o.disabled)).toEqual([false, false]);
+      });
+    });
+
+    it("says so when the answer reaches nobody, and when Claude stops waiting", async () => {
+      await bootWithPlan();
+      env.answerFails = true;
+      await answer("Approve");
+      expect(toast()).toContain("Your answer didn't reach Claude.");
+      env.plans.delete("/plan.md");
+      await new Promise((r) => setTimeout(r, 1100));
+      await flush();
+      expect(bar()).toBe(null);
+      expect(toast()).toBe("Claude stopped waiting on plan.md.");
+    });
   });
 
   it("Cmd+W on a dirty tab asks first; Cancel keeps the tab and the edits", async () => {
