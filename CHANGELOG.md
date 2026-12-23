@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.17.0
+
+Review Claude's plans in Glance, and see why it changed something.
+
+- When Claude Code finishes a plan, the plan opens in Glance and Claude waits for you. Edit it or comment on it, then choose Approve or Send back. Answer in Claude takes you back to Claude's own prompt.
+- The decisions and risks Claude sees in a plan show up as cards above your comments. Pick an option with a click, or reply in your own words.
+- After a big task, Claude can leave a one-page debrief: the outcome, what you need to decide, and what each claim rests on.
+- When Claude revises a document you're reviewing, a "why" chip beside a change opens its reason, along with the comment of yours that prompted it. Reply to question a reason. Mark reviewed clears them.
+- Unsaved text survives a crash, a force quit or quitting from the Dock. Glance offers to restore it the next time it opens.
+- If a file becomes unreadable while it's open, Glance asks before saving over it.
+- Glance ▸ Review Claude's plans in Glance and Glance ▸ Ask Claude to debrief big tasks turn those two on or off.
+- Start a new Claude Code session after updating to get the Claude features.
+
 ## 0.16.1
 
 Fixes for replies and for knowing when Claude is listening.
