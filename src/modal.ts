@@ -141,6 +141,26 @@ export function confirmUnsaved(fileName: string): Promise<UnsavedChoice> {
   });
 }
 
+// Saving over a file whose current contents Glance can't read, so can't show.
+// Cancel is the default; Escape, the backdrop and aborting `signal` cancel.
+export function confirmReplaceUnreadable(fileName: string, signal: AbortSignal): Promise<boolean> {
+  return new Promise((resolve) => {
+    const done = (replace: boolean) => { m.close(); resolve(replace); };
+    const m = openModal({ title: `Replace ${fileName}?`, onEscape: () => done(false), decision: true });
+    const msg = document.createElement("p");
+    msg.textContent = "This file changed on disk, and Glance can't read what's there now. Saving replaces it with the text in this tab.";
+    m.body.appendChild(msg);
+
+    const replace = button("Replace");
+    const cancel = button("Cancel", true);
+    replace.onclick = () => done(true);
+    cancel.onclick = () => done(false);
+    signal.addEventListener("abort", () => done(false), { once: true });
+    m.footer.append(replace, cancel);
+    cancel.focus();
+  });
+}
+
 // Unsaved edits were left behind by an exit that skipped the unsaved prompt.
 // `folder` tells same-named files apart: the tab behind may be another doc.
 // `when` says when they were made, already formatted. No Escape: a dismissed

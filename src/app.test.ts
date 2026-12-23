@@ -911,6 +911,88 @@ describe("recovery copies of unsaved edits", () => {
     });
   });
 
+  describe("when the file has become unreadable", () => {
+    const OTHERS = "<bytes Glance can't read>";
+    const unreadable = async (path: string) => {
+      env.fs.set(path, OTHERS);
+      await emit("file-error", { path, message: "it is no longer valid UTF-8 text" });
+    };
+
+    it("a refused save leaves the doc dirty and keeps its copy, on save, close and quit; Replace clears it", async () => {
+      await bootWithTyped();
+      await unreadable("/a.md");
+      const untouched = async () => {
+        await click("Cancel");
+        await pause();
+        await flush();
+        expect(tabs()).toEqual(["/a.md"]);
+        expect(isDirtyTab("/a.md")).toBe(true);
+        expect(env.unsaved.get("/a.md")).toBe(true);
+        expect(env.copies.get("/a.md")).toMatchObject({ text: "typed a\n", base: "a\n" });
+        expect(env.fs.get("/a.md")).toBe(OTHERS);
+        expect(env.calls).toEqual([]);
+      };
+      await emit("menu-save");
+      expect(modalText()).toContain("Replace a.md?");
+      await untouched();
+      for (const leave of ["close-active-tab", "quit-requested"]) {
+        await emit(leave);
+        await click("Save");
+        expect(modalText()).toContain("Replace a.md?");
+        await untouched();
+      }
+      await emit("menu-save");
+      await click("Replace");
+      expect(env.fs.get("/a.md")).toBe("typed a\n");
+      expect(isDirtyTab("/a.md")).toBe(false);
+      expect(env.copies.size).toBe(0);
+    });
+
+    it("a report arriving while a save checks a deleted file still asks", async () => {
+      await bootWithTyped();
+      await emit("file-removed", "/a.md");
+      const g = gate();
+      env.readGates.set("/a.md", g.promise);
+      await emit("menu-save");
+      await emit("file-error", { path: "/a.md", message: "it is no longer valid UTF-8 text" });
+      g.release(); // the read saw the text from before the change
+      await flush();
+      expect(modalText()).toContain("Replace a.md?");
+      expect(env.writes).toEqual([]);
+      await click("Cancel");
+      expect(isDirtyTab("/a.md")).toBe(true);
+      expect(env.copies.has("/a.md")).toBe(true);
+    });
+
+    it.each([["Approve", "approve"], ["Send back", "send_back"], ["Answer in Claude", "release"]])(
+      "%s on a plan isn't sent when the save is refused, and is once it's replaced", async (label, decision) => {
+        env.fs.set("/plan.md", "Use Redis.\n");
+        env.plans.set("/plan.md", "t1");
+        env.launch = ["/plan.md"];
+        await boot();
+        await type("EDITED ");
+        await pause();
+        await flush();
+        await unreadable("/plan.md");
+        const answer = async () => {
+          Array.from(document.querySelectorAll<HTMLButtonElement>("#plan-bar button")).find((b) => b.textContent === label)!.click();
+          await flush();
+        };
+        await answer();
+        expect(modalText()).toContain("Replace plan.md?");
+        expect(env.answers).toEqual([]);
+        await click("Cancel");
+        expect(env.answers).toEqual([]);
+        expect(isDirtyTab("/plan.md")).toBe(true);
+        expect(env.copies.get("/plan.md")?.text).toBe("EDITED Use Redis.\n");
+        expect(env.fs.get("/plan.md")).toBe(OTHERS);
+        await answer(); // the bar is still there to use
+        await click("Replace");
+        expect(env.answers).toEqual([["/plan.md", "t1", decision, "EDITED Use Redis.\n"]]);
+        expect(env.copies.size).toBe(0);
+      });
+  });
+
   it("a copy that matches the file is dropped without asking", async () => {
     env.fs.set("/a.md", "same\n");
     env.copies.set("/a.md", copy("/a.md", "same\n", "old\n"));
@@ -1189,6 +1271,197 @@ describe("opening files", () => {
     await boot();
     await emit("file-error", { path: "/a.md", message: "not valid UTF-8" });
     expect(toastText()).toContain("a.md changed on disk but can't be read");
+  });
+});
+
+describe("saving over a file that became unreadable", () => {
+  const OTHERS = "<bytes Glance can't read>";
+  const unreadable = async () => {
+    env.fs.set("/a.md", OTHERS);
+    await emit("file-error", { path: "/a.md", message: "it is no longer valid UTF-8 text" });
+  };
+  const PROMPT = "Replace a.md?";
+
+  beforeEach(async () => {
+    env.fs.set("/a.md", "hello\n");
+    env.launch = ["/a.md"];
+    await boot();
+    await type("MINE ");
+    await unreadable();
+  });
+
+  it("Save asks first; Cancel leaves the file and the edits alone, and the next Save asks again", async () => {
+    await emit("menu-save");
+    expect(modalText()).toContain(PROMPT);
+    expect(env.writes).toEqual([]);
+    await emit("menu-save"); // a repeat doesn't stack a second prompt
+    expect(modalCount()).toBe(1);
+    await click("Cancel");
+    expect(modalCount()).toBe(0);
+    expect(env.fs.get("/a.md")).toBe(OTHERS);
+    expect(await editorText()).toBe("MINE hello\n");
+    expect(isDirtyTab("/a.md")).toBe(true);
+    await emit("menu-save");
+    expect(modalText()).toContain(PROMPT);
+  });
+
+  it("Replace saves the edits, and later saves don't ask", async () => {
+    await emit("menu-save");
+    await click("Replace");
+    expect(env.fs.get("/a.md")).toBe("MINE hello\n");
+    expect(isDirtyTab("/a.md")).toBe(false);
+    await type("MORE ");
+    await emit("menu-save");
+    expect(modalCount()).toBe(0);
+    expect(env.fs.get("/a.md")).toBe("MORE MINE hello\n");
+  });
+
+  it("a failed write keeps asking", async () => {
+    await emit("menu-save");
+    env.writeGate = Promise.reject("disk full");
+    env.writeGate.catch(() => {});
+    await click("Replace");
+    expect(modalText()).toContain("Couldn't save a.md");
+    await click("OK");
+    env.writeGate = null;
+    await emit("menu-save");
+    expect(modalText()).toContain(PROMPT);
+  });
+
+  it("cancelling stops the tab from closing", async () => {
+    await emit("close-active-tab");
+    await click("Save");
+    expect(modalText()).toContain(PROMPT);
+    await click("Cancel");
+    expect(tabs()).toEqual(["/a.md"]);
+    expect(env.fs.get("/a.md")).toBe(OTHERS);
+    expect(await editorText()).toBe("MINE hello\n");
+  });
+
+  it("cancelling stops a quit; replacing lets it finish", async () => {
+    await emit("quit-requested");
+    await click("Save");
+    await click("Cancel");
+    expect(env.calls).toEqual([]);
+    expect(env.fs.get("/a.md")).toBe(OTHERS);
+    await emit("quit-requested");
+    await click("Save");
+    await click("Replace");
+    expect(env.fs.get("/a.md")).toBe("MINE hello\n");
+    expect(env.calls).toEqual(["quit"]);
+  });
+
+  it("the file going back to the text Glance knows ends the asking", async () => {
+    env.fs.set("/a.md", "hello\n");
+    await diskChange("/a.md", "hello\n");
+    await emit("menu-save");
+    expect(modalCount()).toBe(0);
+    expect(env.fs.get("/a.md")).toBe("MINE hello\n");
+  });
+
+  it("other readable text goes through the changed-on-disk prompt, even with this one open", async () => {
+    await emit("menu-save");
+    env.fs.set("/a.md", "theirs\n");
+    await diskChange("/a.md", "theirs\n");
+    await click("Replace");
+    expect(env.writes).toEqual([]);
+    expect(modalText()).toContain("changed on disk while you have unsaved edits");
+    await click("Keep mine");
+    await emit("menu-save");
+    expect(modalCount()).toBe(0);
+    expect(env.fs.get("/a.md")).toBe("MINE hello\n");
+  });
+
+  it("answering an older changed-on-disk prompt doesn't end the asking", async () => {
+    await diskChange("/a.md", "theirs\n");
+    await unreadable();
+    await emit("menu-save"); // refused, as ever, while that prompt is open
+    await click("Keep mine");
+    expect(modalCount()).toBe(0);
+    await emit("menu-save");
+    expect(modalText()).toContain(PROMPT);
+    expect(env.fs.get("/a.md")).toBe(OTHERS);
+  });
+
+  it("a file that turns unreadable while a save is being written still asks next time", async () => {
+    await emit("menu-save");
+    const g = gate();
+    env.writeGate = g.promise;
+    await click("Replace");
+    await emit("file-error", { path: "/a.md", message: "it is no longer valid UTF-8 text" });
+    g.release();
+    await flush();
+    await type("MORE ");
+    await emit("menu-save");
+    expect(modalText()).toContain(PROMPT);
+  });
+
+  it("a save pressed during the close prompt doesn't stop the close", async () => {
+    await emit("close-active-tab");
+    await emit("menu-save");
+    await click("Save");
+    await click("Replace");
+    expect(env.writes).toEqual([["/a.md", "MINE hello\n"]]);
+    expect(tabs()).toEqual([]);
+  });
+
+  it("a save pressed during the quit prompt doesn't stop the quit; Cancel does", async () => {
+    await emit("quit-requested");
+    await emit("menu-save");
+    await click("Save");
+    await click("Cancel");
+    expect(env.calls).toEqual([]);
+    await emit("quit-requested");
+    await emit("menu-save");
+    await click("Save");
+    await click("Replace");
+    expect(env.writes).toEqual([["/a.md", "MINE hello\n"]]);
+    expect(env.calls).toEqual(["quit"]);
+  });
+
+  it("closing without saving takes the prompt away with the tab", async () => {
+    await emit("close-active-tab");
+    await emit("menu-save");
+    await click("Don't Save");
+    expect(tabs()).toEqual([]);
+    expect(modalCount()).toBe(0);
+    expect(env.fs.get("/a.md")).toBe(OTHERS);
+  });
+
+  it("a deleted file that comes back unreadable is no longer shown as deleted, and Save asks", async () => {
+    await emit("file-removed", "/a.md");
+    expect(document.querySelector("#tabs .removed")).not.toBeNull();
+    await unreadable();
+    expect(document.querySelector("#tabs .removed")).toBeNull();
+    await emit("menu-save");
+    expect(modalText()).toContain(PROMPT);
+  });
+
+  it("a file that turns readable during a write that fails ends the asking", async () => {
+    await emit("menu-save");
+    let fail!: (reason: string) => void;
+    env.writeGate = new Promise<void>((_, reject) => { fail = reject; });
+    await click("Replace");
+    await diskChange("/a.md", "theirs\n");
+    fail("disk full");
+    await flush();
+    env.writeGate = null;
+    await click("Keep mine");
+    await click("OK");
+    await emit("menu-save");
+    expect(modalCount()).toBe(0);
+    expect(env.fs.get("/a.md")).toBe("MINE hello\n");
+  });
+
+  it("closing the tab forgets it", async () => {
+    await emit("close-active-tab");
+    await click("Don't Save");
+    env.fs.set("/a.md", "fresh\n");
+    await emit("open-file", "/a.md");
+    await type("NEW ");
+    await emit("menu-save");
+    expect(modalCount()).toBe(0);
+    expect(env.fs.get("/a.md")).toBe("NEW fresh\n");
   });
 });
 

@@ -91,7 +91,12 @@ export function setReviewedBaseline(s: State, id: string, content: string): Stat
 }
 
 export function markRemoved(s: State, absPath: string): State {
-  return { ...s, docs: s.docs.map((d) => d.absPath === absPath ? { ...d, existsOnDisk: false } : d) };
+  return { ...s, docs: s.docs.map((d) => d.absPath === absPath ? { ...d, existsOnDisk: false, unreadable: false } : d) };
+}
+
+// Unreadable means the file is there, so it also ends a "deleted" state.
+export function setUnreadable(s: State, id: string, unreadable: boolean): State {
+  return mapDoc(s, id, (d) => ({ ...d, unreadable, existsOnDisk: unreadable || d.existsOnDisk }));
 }
 
 export function applyDiskChange(s: State, id: string, diskContent: string): State {

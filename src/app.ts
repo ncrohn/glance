@@ -3,7 +3,7 @@ import {
   State, emptyState, openDoc, closeDoc, setActive, getActive,
   toggleViewMode, updateEditorContent, markSaved, applyDiskChange, markRemoved,
   setDocAnnotations, setDocResolutions, setDocActivity, clearDocActivity,
-  markReviewed, setReviewedBaseline, canRevealActive, setDiskContent, restoreEdits,
+  markReviewed, setReviewedBaseline, canRevealActive, setDiskContent, setUnreadable, restoreEdits,
 } from "./store";
 import { isDirty, basename, changedLines, deletedBefore, hasUnreviewedChanges, toLf, withEol, type Doc } from "./document";
 import { parseFrontmatter } from "./frontmatter";
@@ -65,7 +65,7 @@ import { openPaths, pushRecent } from "./session";
 import { needsSetup } from "./integration";
 import { shouldShowCommentHint } from "./hint";
 import type { ClientInfo, CopyKind, IntegrationAction } from "./ipc";
-import { confirmRecovery, confirmUnsaved } from "./modal";
+import { confirmRecovery, confirmReplaceUnreadable, confirmUnsaved } from "./modal";
 import { clampIndex, collectText, findMatches, rangesFor, stepIndex, type Match } from "./find";
 import { mountFindBar, type FindBar } from "./find-bar";
 import { onMenuFind, type FindAction } from "./ipc";
@@ -1446,6 +1446,8 @@ async function closeTab(id: string): Promise<void> {
   } finally {
     closing.delete(id);
   }
+  replacing.get(id)?.prompt.abort();
+  liftedUnreadable.delete(id);
   const pending = pendingReloads.get(id);
   if (pending) { pending.live = false; pendingReloads.delete(id); }
   const doc = state.docs.find((d) => d.id === id);
@@ -1479,6 +1481,15 @@ const inFlightWrites = new Map<string, string[]>();
 interface PendingReload { latest: string; live: boolean }
 const pendingReloads = new Map<string, PendingReload>();
 
+// doc id → the save waiting on an open "Replace?" prompt. Another save of that
+// doc (⌘S, then Save in the close prompt) shares its outcome instead of asking
+// twice; closing the tab dismisses the prompt.
+const replacing = new Map<string, { saved: Promise<boolean>; prompt: AbortController }>();
+
+// Docs whose unreadable mark a write in progress has lifted, to put back if the
+// write fails. A disk event that settles the question meanwhile removes the id.
+const liftedUnreadable = new Set<string>();
+
 // A recovered doc whose file was gone couldn't be watched until the file exists
 // again; for any other doc the watch is already there and this does nothing.
 function watchRecreated(absPath: string): void {
@@ -1509,10 +1520,36 @@ async function clearToRecreate(id: string): Promise<boolean> {
   return false;
 }
 
+// Save a doc, asking first when that would destroy contents Glance can't read
+// and so nobody has seen here. Resolves true once the text is on disk.
+async function saveDoc(id: string): Promise<boolean> {
+  if (replacing.has(id)) return askToReplace(id);
+  // Before the unreadable check: this reads the file, and the watcher can report
+  // it unreadable meanwhile.
+  if (!(await clearToRecreate(id))) return false;
+  const doc = state.docs.find((d) => d.id === id);
+  if (!doc || recovery.isHeld(id)) return false;
+  return doc.unreadable && !pendingReloads.has(id) ? askToReplace(id) : writeDoc(id);
+}
+
+function askToReplace(id: string): Promise<boolean> {
+  const open = replacing.get(id);
+  if (open) return open.saved;
+  const doc = state.docs.find((d) => d.id === id);
+  if (!doc) return Promise.resolve(false);
+  closeMermaidZoom(); // the zoom overlay sits above the modal layer
+  const prompt = new AbortController();
+  const saved = confirmReplaceUnreadable(doc.fileName, prompt.signal).then((replace) => {
+    replacing.delete(id); // before writing: a later save has newer text to write
+    return replace && writeDoc(id);
+  });
+  replacing.set(id, { saved, prompt });
+  return saved;
+}
+
 // Write a doc to disk. On failure the doc stays dirty (markSaved never runs)
 // and the error is surfaced. Resolves true once the text is on disk.
-async function saveDoc(id: string): Promise<boolean> {
-  if (!(await clearToRecreate(id))) return false;
+async function writeDoc(id: string): Promise<boolean> {
   const doc = state.docs.find((d) => d.id === id);
   if (!doc || recovery.isHeld(id)) return false;
   if (pendingReloads.has(id)) {
@@ -1523,12 +1560,18 @@ async function saveDoc(id: string): Promise<boolean> {
   const writes = inFlightWrites.get(doc.absPath) ?? [];
   writes.push(written);
   inFlightWrites.set(doc.absPath, writes);
+  // Cleared before the write, not after: a file-error arriving meanwhile may be
+  // about contents that replaced ours, and has to survive this save.
+  if (doc.unreadable) liftedUnreadable.add(id);
+  state = setUnreadable(state, id, false);
   try {
     await writeFile(doc.absPath, written);
   } catch (err) {
+    if (liftedUnreadable.has(id)) state = setUnreadable(state, id, true);
     showNotice(`Couldn't save ${doc.fileName}: ${err}`, false);
     return false;
   } finally {
+    liftedUnreadable.delete(id);
     writes.splice(writes.indexOf(written), 1);
     if (!writes.length) inFlightWrites.delete(doc.absPath);
   }
@@ -1598,6 +1641,8 @@ function isKnownContent(doc: Doc, contents: string): boolean {
 async function handleDiskChange(path: string, contents: string): Promise<void> {
   const doc = state.docs.find((d) => d.absPath === path);
   if (!doc) return;
+  liftedUnreadable.delete(doc.id);
+  state = setUnreadable(state, doc.id, false);
   const open = pendingReloads.get(doc.id);
   if (open) { open.latest = contents; return; }
   if (isKnownContent(doc, contents)) return;
@@ -2261,10 +2306,12 @@ export async function start(): Promise<void> {
   await onOpenFile((absPath) => {
     void openPath(absPath).catch((err) => showNotice(`Couldn't open ${absPath}: ${err}`, false));
   });
-  await onFileRemoved((path) => { state = markRemoved(state, path); render(); });
+  await onFileRemoved((path) => { liftedUnreadable.delete(path); state = markRemoved(state, path); render(); });
   await onFileError(({ path, message }) => {
     const doc = state.docs.find((d) => d.absPath === path);
     if (!doc) return;
+    state = setUnreadable(state, doc.id, true);
+    if (!doc.existsOnDisk) render(); // it was shown as deleted
     showToast(`${doc.fileName} changed on disk but can't be read: ${message}. The tab shows the last version Glance could read.`, { ms: ERROR_TOAST_MS });
   });
   await onShowIntegrationPicker((action) => { void openIntegrationPicker(action); });
