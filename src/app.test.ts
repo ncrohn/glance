@@ -848,6 +848,69 @@ describe("recovery copies of unsaved edits", () => {
     expect(modalCount()).toBe(0);
   });
 
+  describe("on a plan Claude is waiting on", () => {
+    const answer = async (label: string) => {
+      Array.from(document.querySelectorAll<HTMLElement>("#plan-bar button")).find((b) => b.textContent === label)!.click();
+      await flush();
+    };
+    // An app left holding a plan keeps polling and redraws over the next boot's
+    // page, so each test answers the plan before it boots again or ends.
+    async function bootWithTypedPlan(waiting = true) {
+      env.fs.set("/plan.md", "Use Redis.\n");
+      if (waiting) env.plans.set("/plan.md", "t1");
+      env.launch = ["/plan.md"];
+      await boot();
+      await type("EDITED ");
+      await pause();
+      await flush();
+      expect(env.copies.get("/plan.md")?.text).toBe("EDITED Use Redis.\n");
+      expect(modalCount()).toBe(0);
+    }
+
+    it.each([["Approve", "approve"], ["Send back", "send_back"], ["Answer in Claude", "release"]])(
+      "%s saves the edits and clears their copy, so nothing is offered later", async (label, decision) => {
+        await bootWithTypedPlan();
+        await answer(label);
+        expect(env.answers).toEqual([["/plan.md", "t1", decision, "EDITED Use Redis.\n"]]);
+        expect(env.copies.size).toBe(0);
+        expect(modalCount()).toBe(0);
+
+        env.fs.set("/plan.md", "Revised.\n");
+        env.plans.set("/plan.md", "t2");
+        await diskChange("/plan.md", "Revised.\n");
+        await emit("open-file", "/plan.md");
+        expect(modalCount()).toBe(0);
+        await answer("Answer in Claude");
+        expect(env.answers[env.answers.length - 1]).toEqual(["/plan.md", "t2", "release", "Revised.\n"]);
+
+        await pause();
+        await boot();
+        expect(modalCount()).toBe(0);
+      });
+
+    it.each([["Save", "EDITED Use Redis.\n"], ["Don't Save", "Use Redis.\n"]])(
+      "closing the tab with %s hands the plan back and clears the copy", async (choice, onDisk) => {
+        await bootWithTypedPlan();
+        await emit("close-active-tab");
+        await click(choice);
+        expect(env.answers).toEqual([["/plan.md", "t1", "release", onDisk]]);
+        expect(env.copies.size).toBe(0);
+        await emit("open-file", "/plan.md");
+        expect(modalCount()).toBe(0);
+      });
+
+    it("edits restored after a crash go to Claude with the answer", async () => {
+      await bootWithTypedPlan(false);
+      env.plans.set("/plan.md", "t1");
+      await boot(); // no quit ran
+      expect(modalText()).toContain("Restore unsaved changes to plan.md?");
+      await click("Restore");
+      await answer("Approve");
+      expect(env.answers).toEqual([["/plan.md", "t1", "approve", "EDITED Use Redis.\n"]]);
+      expect(env.copies.size).toBe(0);
+    });
+  });
+
   it("a copy that matches the file is dropped without asking", async () => {
     env.fs.set("/a.md", "same\n");
     env.copies.set("/a.md", copy("/a.md", "same\n", "old\n"));
