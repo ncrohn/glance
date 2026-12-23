@@ -11,6 +11,7 @@ Review Claude's plans in Glance, and see why it changed something.
 - Unsaved text survives a crash, a force quit or quitting from the Dock. Glance offers to restore it the next time it opens.
 - If a file becomes unreadable while it's open, Glance asks before saving over it.
 - Glance ▸ Review Claude's plans in Glance and Glance ▸ Ask Claude to debrief big tasks turn those two on or off.
+- While plan review is on, Claude Code's own `/plan` sidebar doesn't open. Turn plan review off and start a new session to get it back.
 - Start a new Claude Code session after updating to get the Claude features.
 
 ## 0.16.1
