@@ -11,6 +11,9 @@ const env = {
   launch: [] as string[],
   writes: [] as Array<[string, string]>,
   writeGate: null as null | Promise<void>,
+  // Files the backend can't read, and so won't replace unasked.
+  unreadable: new Set<string>(),
+  watchFails: false,
   readGates: new Map<string, Promise<void>>(),
   annotations: new Map<string, Annotation[]>(),
   storeError: null as null | string,
@@ -29,7 +32,6 @@ const env = {
   released: [] as string[],
   copies: new Map<string, Recovery>(),
   resolved: [] as string[],
-  unreadable: new Set<string>(),
   finder: false,
   wake: "unowned" as string,
   wakeAsked: [] as string[],
@@ -51,6 +53,8 @@ function resetEnv(): void {
   env.launch = [];
   env.writes = [];
   env.writeGate = null;
+  env.unreadable = new Set();
+  env.watchFails = false;
   env.readGates = new Map();
   env.annotations = new Map();
   env.storeError = null;
@@ -61,7 +65,6 @@ function resetEnv(): void {
   env.released = [];
   env.copies = new Map();
   env.resolved = [];
-  env.unreadable = new Set();
   env.finder = false;
   env.wake = "unowned";
   env.wakeAsked = [];
@@ -99,13 +102,20 @@ vi.mock("./ipc", () => ({
     if (!env.fs.has(p)) throw new Error("No such file or directory (os error 2)");
     return env.fs.get(p)!;
   },
-  writeFile: async (p: string, c: string) => {
+  writeFile: async (p: string, c: string, replaceUnreadable = false) => {
     if (env.writeGate) await env.writeGate;
+    if (env.unreadable.has(p) && !replaceUnreadable) return "unreadable";
+    env.unreadable.delete(p);
     env.fs.set(p, c);
     env.writes.push([p, c]);
+    return "saved";
   },
-  // Like the FSEvents backend, which refuses a path that doesn't exist.
-  watchFile: async (p: string) => { if (!env.fs.has(p)) throw new Error("No path was found."); env.watched.push(p); },
+  watchFile: async (p: string) => {
+    if (env.watchFails) throw new Error("too many open files");
+    // Like the FSEvents backend, which refuses a path that doesn't exist.
+    if (!env.fs.has(p)) throw new Error("No path was found.");
+    env.watched.push(p);
+  },
   unwatchFile: async (p: string) => { env.unwatched.push(p); },
   onOpenFile: on("open-file"), onFileChanged: on("file-changed"), onFileRemoved: on("file-removed"),
   onFileError: on("file-error"),
@@ -948,6 +958,40 @@ describe("recovery copies of unsaved edits", () => {
       expect(env.copies.size).toBe(0);
     });
 
+    it.each([["not yet reported", false], ["the watch failed", true]])(
+      "%s: a save the write itself refuses keeps the edits, their copy and the plan's answer back", async (_, watchFails) => {
+        env.watchFails = watchFails;
+        env.fs.set("/plan.md", "Use Redis.\n");
+        env.plans.set("/plan.md", "t1");
+        env.launch = ["/plan.md"];
+        await boot();
+        await type("EDITED ");
+        await pause();
+        await flush();
+        env.fs.set("/plan.md", OTHERS);
+        env.unreadable.add("/plan.md");
+        const approve = async () => {
+          Array.from(document.querySelectorAll<HTMLButtonElement>("#plan-bar button")).find((b) => b.textContent === "Approve")!.click();
+          await flush();
+        };
+        for (const save of [() => emit("menu-save"), approve]) {
+          await save();
+          expect(modalText()).toContain("Replace plan.md?");
+          await click("Cancel");
+          await pause();
+          await flush();
+          expect(env.answers).toEqual([]);
+          expect(isDirtyTab("/plan.md")).toBe(true);
+          expect(env.unsaved.get("/plan.md")).toBe(true);
+          expect(env.copies.get("/plan.md")).toMatchObject({ text: "EDITED Use Redis.\n", base: "Use Redis.\n" });
+          expect(env.fs.get("/plan.md")).toBe(OTHERS);
+        }
+        await approve();
+        await click("Replace");
+        expect(env.answers).toEqual([["/plan.md", "t1", "approve", "EDITED Use Redis.\n"]]);
+        expect(env.copies.size).toBe(0);
+      });
+
     it("a report arriving while a save checks a deleted file still asks", async () => {
       await bootWithTyped();
       await emit("file-removed", "/a.md");
@@ -1462,6 +1506,81 @@ describe("saving over a file that became unreadable", () => {
     await emit("menu-save");
     expect(modalCount()).toBe(0);
     expect(env.fs.get("/a.md")).toBe("NEW fresh\n");
+  });
+});
+
+describe("saving over an unreadable file the watcher never reported", () => {
+  const OTHERS = "<bytes Glance can't read>";
+  const PROMPT = "Replace a.md?";
+  const overwritten = () => { env.fs.set("/a.md", OTHERS); env.unreadable.add("/a.md"); };
+
+  async function bootEdited() {
+    env.fs.set("/a.md", "hello\n");
+    env.launch = ["/a.md"];
+    await boot();
+    await type("MINE ");
+    overwritten();
+  }
+
+  it.each([["not yet reported", false], ["the watch failed", true]])("%s: Save asks, Cancel keeps both, Replace saves", async (_, watchFails) => {
+    env.watchFails = watchFails;
+    await bootEdited();
+    await emit("menu-save");
+    expect(modalText()).toContain(PROMPT);
+    await emit("menu-save"); // a repeat shares the question
+    expect(modalCount()).toBe(1);
+    await click("Cancel");
+    expect(env.writes).toEqual([]);
+    expect(env.fs.get("/a.md")).toBe(OTHERS);
+    expect(await editorText()).toBe("MINE hello\n");
+    expect(isDirtyTab("/a.md")).toBe(true);
+
+    await emit("menu-save");
+    await click("Replace");
+    expect(env.fs.get("/a.md")).toBe("MINE hello\n");
+    expect(isDirtyTab("/a.md")).toBe(false);
+    expect(modalCount()).toBe(0);
+    await type("MORE ");
+    await emit("menu-save");
+    expect(modalCount()).toBe(0);
+    expect(env.fs.get("/a.md")).toBe("MORE MINE hello\n");
+  });
+
+  it("after Cancel, a file that reads again saves without asking, even with no watcher to say so", async () => {
+    env.watchFails = true;
+    await bootEdited();
+    await emit("menu-save");
+    await click("Cancel");
+    env.unreadable.clear();
+    await emit("menu-save");
+    expect(modalCount()).toBe(0);
+    expect(env.fs.get("/a.md")).toBe("MINE hello\n");
+  });
+
+  it("the watcher's report arriving under the prompt doesn't ask twice", async () => {
+    await bootEdited();
+    await emit("menu-save");
+    await emit("file-error", { path: "/a.md", message: "it is no longer valid UTF-8 text" });
+    await click("Replace");
+    expect(modalCount()).toBe(0);
+    expect(env.writes).toEqual([["/a.md", "MINE hello\n"]]);
+  });
+
+  it("Cancel stops a close and a quit; Replace lets the quit finish", async () => {
+    await bootEdited();
+    await emit("close-active-tab");
+    await click("Save");
+    await click("Cancel");
+    expect(tabs()).toEqual(["/a.md"]);
+    await emit("quit-requested");
+    await click("Save");
+    await click("Cancel");
+    expect(env.calls).toEqual([]);
+    await emit("quit-requested");
+    await click("Save");
+    await click("Replace");
+    expect(env.fs.get("/a.md")).toBe("MINE hello\n");
+    expect(env.calls).toEqual(["quit"]);
   });
 });
 

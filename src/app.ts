@@ -1541,7 +1541,7 @@ function askToReplace(id: string): Promise<boolean> {
   const prompt = new AbortController();
   const saved = confirmReplaceUnreadable(doc.fileName, prompt.signal).then((replace) => {
     replacing.delete(id); // before writing: a later save has newer text to write
-    return replace && writeDoc(id);
+    return replace && writeDoc(id, true);
   });
   replacing.set(id, { saved, prompt });
   return saved;
@@ -1549,7 +1549,7 @@ function askToReplace(id: string): Promise<boolean> {
 
 // Write a doc to disk. On failure the doc stays dirty (markSaved never runs)
 // and the error is surfaced. Resolves true once the text is on disk.
-async function writeDoc(id: string): Promise<boolean> {
+async function writeDoc(id: string, replaceUnreadable = false): Promise<boolean> {
   const doc = state.docs.find((d) => d.id === id);
   if (!doc || recovery.isHeld(id)) return false;
   if (pendingReloads.has(id)) {
@@ -1564,8 +1564,9 @@ async function writeDoc(id: string): Promise<boolean> {
   // about contents that replaced ours, and has to survive this save.
   if (doc.unreadable) liftedUnreadable.add(id);
   state = setUnreadable(state, id, false);
+  let outcome: Awaited<ReturnType<typeof writeFile>>;
   try {
-    await writeFile(doc.absPath, written);
+    outcome = await writeFile(doc.absPath, written, replaceUnreadable);
   } catch (err) {
     if (liftedUnreadable.has(id)) state = setUnreadable(state, id, true);
     showNotice(`Couldn't save ${doc.fileName}: ${err}`, false);
@@ -1575,6 +1576,9 @@ async function writeDoc(id: string): Promise<boolean> {
     writes.splice(writes.indexOf(written), 1);
     if (!writes.length) inFlightWrites.delete(doc.absPath);
   }
+  // The watcher hadn't reported it, or isn't running. Doc.unreadable stays as it
+  // was: with no watcher nothing would clear it, and the next save checks again.
+  if (outcome === "unreadable") return askToReplace(id);
   if (!doc.existsOnDisk) watchRecreated(doc.absPath);
   state = markSaved(state, id, written);
   const saved = state.docs.find((d) => d.id === id);

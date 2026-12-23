@@ -133,8 +133,12 @@ export function readFile(path: string): Promise<string> {
   return invoke<string>("read_file", { path });
 }
 
-export function writeFile(path: string, contents: string): Promise<void> {
-  return invoke<void>("write_file", { path, contents });
+/** "unreadable": nothing was written, because the file holds something Glance
+ * can't read. Ask, then pass `replaceUnreadable` to save over it. */
+export function writeFile(
+  path: string, contents: string, replaceUnreadable = false,
+): Promise<"saved" | "unreadable"> {
+  return invoke<"saved" | "unreadable">("write_file", { path, contents, replaceUnreadable });
 }
 
 export function watchFile(path: string): Promise<void> {
