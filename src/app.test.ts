@@ -2,6 +2,7 @@
 // Drives the real app.ts start() against a fake Tauri backend (./ipc mocked).
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { Annotation } from "./annotations";
+import type { Recovery } from "./recovery";
 
 type Handler = (payload: any) => any;
 const env = {
@@ -26,6 +27,7 @@ const env = {
   version: "0.0.0-test",
   unsaved: new Map<string, boolean>(),
   released: [] as string[],
+  copies: new Map<string, Recovery>(),
   wake: "unowned" as string,
   wakeAsked: [] as string[],
 };
@@ -48,6 +50,7 @@ function resetEnv(): void {
   env.latestRelease = null;
   env.unsaved = new Map();
   env.released = [];
+  env.copies = new Map();
   env.wake = "unowned";
   env.wakeAsked = [];
   env.version = "0.0.0-test";
@@ -57,6 +60,12 @@ const on = (name: string) => async (cb: Handler) => { env.handlers.set(name, cb)
 const storeOp = async () => { if (env.storeError) throw env.storeError; };
 
 vi.mock("./ipc", () => ({
+  readRecovery: async (p: string) => env.copies.get(p) ?? null,
+  writeRecovery: async (p: string, text: string, base: string) => {
+    env.copies.set(p, { docPath: p, text, base, savedAt: "2026-12-22T10:00:00Z" });
+  },
+  clearRecovery: async (p: string) => { env.copies.delete(p); },
+  listRecoveries: async () => [...env.copies.keys()],
   appVersion: async () => env.version,
   openExternal: async () => {}, openFileExternal: async () => {},
   localFileUrl: (p: string) => p, resolveWikilink: async () => null,
@@ -100,6 +109,19 @@ vi.mock("./ipc", () => ({
   quitApp: async () => { env.calls.push("quit"); },
   readReviewed: async () => null, writeReviewed: async () => {},
 }));
+// An earlier test's app is still alive and may have a copy waiting to be
+// written; keep it out of this test's store.
+vi.mock("./recovery", async (original) => {
+  const real = await original<typeof import("./recovery")>();
+  const createRecoveryKeeper: typeof real.createRecoveryKeeper = (store, opts) => {
+    const mine = env.copies;
+    return real.createRecoveryKeeper({
+      write: async (...args) => { if (env.copies === mine) await store.write(...args); },
+      clear: async (...args) => { if (env.copies === mine) await store.clear(...args); },
+    }, opts);
+  };
+  return { ...real, createRecoveryKeeper };
+});
 vi.mock("./mermaid", () => ({ renderMermaidBlocks: async () => {} }));
 
 const flush = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setTimeout(r, 0)); };
@@ -369,6 +391,133 @@ describe("unsaved edits on close and quit", () => {
     await click("Save");
     expect(env.calls).toEqual([]);
     expect(modalText()).toContain("disk full");
+  });
+});
+
+describe("recovery copies of unsaved edits", () => {
+  const pause = () => new Promise((r) => setTimeout(r, 450));
+  const copy = (path: string, text: string, base: string): Recovery =>
+    ({ docPath: path, text, base, savedAt: "2026-12-22T10:00:00Z" });
+
+  async function bootWithTyped() {
+    env.fs.set("/a.md", "a\n");
+    env.launch = ["/a.md"];
+    await boot();
+    await type("typed ");
+    await pause();
+    await flush();
+  }
+
+  it("typing leaves a copy, a killed app offers it at next launch, and Restore brings it back dirty", async () => {
+    await bootWithTyped();
+    expect(env.copies.get("/a.md")).toMatchObject({ text: "typed a\n", base: "a\n" });
+    env.launch = [];
+    await boot(); // no quit ran
+    expect(modalText()).toContain("Restore unsaved changes to a.md?");
+    expect(env.copies.has("/a.md")).toBe(true);
+    await click("Restore");
+    expect(isDirtyTab("/a.md")).toBe(true);
+    expect(await editorText()).toBe("typed a\n");
+    expect(env.fs.get("/a.md")).toBe("a\n");
+    expect(env.copies.has("/a.md")).toBe(true);
+    await emit("menu-save");
+    expect(env.fs.get("/a.md")).toBe("typed a\n");
+    expect(env.copies.size).toBe(0);
+  });
+
+  it("Save and Don't Save delete the copy, on close and on quit", async () => {
+    await bootWithTyped();
+    await emit("menu-save");
+    expect(env.copies.size).toBe(0);
+    await type("more ");
+    await pause();
+    expect(env.copies.size).toBe(1);
+    await emit("quit-requested");
+    await click("Cancel");
+    expect(env.copies.size).toBe(1);
+    await emit("quit-requested");
+    await click("Don't Save");
+    expect(env.calls).toEqual(["quit"]);
+    expect(env.copies.size).toBe(0);
+
+    await bootWithTyped();
+    await emit("close-active-tab");
+    await click("Don't Save");
+    expect(env.copies.size).toBe(0);
+  });
+
+  it("a file changed since the copy asks which to keep, and touches neither before the answer", async () => {
+    env.fs.set("/a.md", "outside\n");
+    env.fs.set("/b.md", "outside\n");
+    env.copies.set("/a.md", copy("/a.md", "mine\n", "old\n"));
+    env.copies.set("/b.md", copy("/b.md", "mine\n", "old\n"));
+    env.launch = ["/a.md", "/b.md"];
+    await boot();
+    expect(modalText()).toContain("changed on disk since");
+    expect(env.copies.size).toBe(2);
+    expect(env.writes).toEqual([]);
+    await click("Use disk version");
+    expect(env.copies.has("/a.md")).toBe(false);
+    expect(isDirtyTab("/a.md")).toBe(false);
+    await click("Restore mine");
+    expect(isDirtyTab("/b.md")).toBe(true);
+    expect(env.fs.get("/b.md")).toBe("outside\n");
+    expect(modalCount()).toBe(0);
+  });
+
+  it("a change on disk while the offer is open turns it into a conflict", async () => {
+    env.fs.set("/a.md", "a\n");
+    env.copies.set("/a.md", copy("/a.md", "mine\n", "a\n"));
+    env.launch = ["/a.md"];
+    await boot();
+    await diskChange("/a.md", "outside\n");
+    await click("Restore");
+    expect(modalText()).toContain("changed on disk since");
+    expect(env.copies.has("/a.md")).toBe(true);
+    await click("Restore mine");
+    expect(await editorText()).toBe("mine\n");
+  });
+
+  it("quitting or Cmd+W with the offer unanswered keeps the copy", async () => {
+    env.fs.set("/a.md", "a\n");
+    env.copies.set("/a.md", copy("/a.md", "mine\n", "a\n"));
+    env.launch = ["/a.md"];
+    await boot();
+    await emit("close-active-tab");
+    expect(tabs()).toEqual(["/a.md"]);
+    await emit("quit-requested");
+    expect(env.calls).toEqual(["quit"]);
+    expect(env.copies.has("/a.md")).toBe(true);
+  });
+
+  it("a deleted file's text comes back, and Save recreates the file", async () => {
+    env.copies.set("/gone.md", copy("/gone.md", "mine\n", "old\n"));
+    await boot();
+    expect(modalText()).toContain("no longer on disk");
+    await click("Restore");
+    env.watched = [];
+    await emit("menu-save");
+    expect(env.fs.get("/gone.md")).toBe("mine\n");
+    expect(env.watched).toEqual(["/gone.md"]);
+    expect(env.copies.size).toBe(0);
+  });
+
+  it("Don't Restore on a deleted file closes its tab and deletes the copy", async () => {
+    env.copies.set("/gone.md", copy("/gone.md", "mine\n", "old\n"));
+    await boot();
+    await click("Don't Restore");
+    expect(tabs()).toEqual([]);
+    expect(env.copies.size).toBe(0);
+    expect(env.fs.has("/gone.md")).toBe(false);
+  });
+
+  it("a copy that matches the file is dropped without asking", async () => {
+    env.fs.set("/a.md", "same\n");
+    env.copies.set("/a.md", copy("/a.md", "same\n", "old\n"));
+    env.launch = ["/a.md"];
+    await boot();
+    expect(modalCount()).toBe(0);
+    expect(env.copies.size).toBe(0);
   });
 });
 

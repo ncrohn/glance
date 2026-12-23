@@ -3,7 +3,7 @@ import {
   State, emptyState, openDoc, closeDoc, setActive, getActive,
   toggleViewMode, updateEditorContent, markSaved, applyDiskChange, markRemoved,
   setDocAnnotations, setDocResolutions, setDocActivity, clearDocActivity,
-  markReviewed, setReviewedBaseline, canRevealActive, setDiskContent,
+  markReviewed, setReviewedBaseline, canRevealActive, setDiskContent, restoreEdits,
 } from "./store";
 import { isDirty, basename, changedLines, deletedBefore, hasUnreviewedChanges, toLf, withEol, type Doc } from "./document";
 import { parseFrontmatter } from "./frontmatter";
@@ -26,6 +26,8 @@ import {
 } from "./annotations";
 import { captureSelection } from "./anchor-capture";
 import { resolveOpenTarget } from "./ipc";
+import { clearRecovery, listRecoveries, readRecovery, writeRecovery } from "./ipc";
+import { createRecoveryKeeper, planRecovery, type Recovery } from "./recovery";
 import { showCommentComposer } from "./composer";
 import { showToast } from "./toast";
 import { applyRailWidth, mountRailResizer, parseRailWidth } from "./rail-resize";
@@ -61,7 +63,7 @@ import { openPaths, pushRecent } from "./session";
 import { needsSetup } from "./integration";
 import { shouldShowCommentHint } from "./hint";
 import type { ClientInfo, CopyKind, IntegrationAction } from "./ipc";
-import { confirmUnsaved } from "./modal";
+import { confirmRecovery, confirmUnsaved } from "./modal";
 import { clampIndex, collectText, findMatches, rangesFor, stepIndex, type Match } from "./find";
 import { mountFindBar, type FindBar } from "./find-bar";
 import { onMenuFind, type FindAction } from "./ipc";
@@ -1053,7 +1055,20 @@ function syncShowInFinderMenu(): void {
 // keeps its marker while it has unsaved edits.
 const unsavedSent = new Map<string, boolean>();
 
+// Copies of unsaved text under ~/.glance/recovery, for a Dock quit, logout or
+// crash, none of which run the unsaved prompt.
+let recoveryFailed = false;
+const recovery = createRecoveryKeeper({ write: writeRecovery, clear: clearRecovery }, {
+  onError: (path, err) => {
+    console.warn("recovery copy failed for", path, err);
+    if (recoveryFailed) return;
+    recoveryFailed = true;
+    showToast(`Couldn't update the recovery copy of ${basename(path)}. Save to keep your changes safe.`, { ms: ERROR_TOAST_MS });
+  },
+});
+
 function syncUnsavedMarkers(): void {
+  recovery.sync(state.docs);
   const open = new Set<string>();
   for (const doc of state.docs) {
     open.add(doc.absPath);
@@ -1285,7 +1300,7 @@ async function settleUnsaved(id: string): Promise<boolean> {
 const closing = new Set<string>();
 
 async function closeTab(id: string): Promise<void> {
-  if (closing.has(id)) return;
+  if (closing.has(id) || recovery.isHeld(id)) return;
   closing.add(id);
   try {
     if (!(await settleUnsaved(id))) return;
@@ -1326,7 +1341,7 @@ const pendingReloads = new Map<string, PendingReload>();
 // and the error is surfaced. Resolves true once the text is on disk.
 async function saveDoc(id: string): Promise<boolean> {
   const doc = state.docs.find((d) => d.id === id);
-  if (!doc) return false;
+  if (!doc || recovery.isHeld(id)) return false;
   if (pendingReloads.has(id)) {
     showToast(`${doc.fileName} changed on disk. Choose Keep mine or Load disk before saving.`);
     return false;
@@ -1344,6 +1359,9 @@ async function saveDoc(id: string): Promise<boolean> {
     writes.splice(writes.indexOf(written), 1);
     if (!writes.length) inFlightWrites.delete(doc.absPath);
   }
+  // A recovered doc whose file was gone couldn't be watched until this save
+  // recreated it; for any other doc the watch already exists.
+  if (!doc.existsOnDisk) void watchFile(doc.absPath).catch((err) => console.warn("watchFile failed for", doc.absPath, err));
   state = markSaved(state, id, written);
   const saved = state.docs.find((d) => d.id === id);
   if (saved) void writeReviewed(saved.absPath, saved.reviewedContent);
@@ -1370,7 +1388,12 @@ async function requestQuit(): Promise<void> {
   quitting = true;
   try {
     if (!(await settleAllUnsaved())) return;
-    await quitApp().catch((err) => showNotice(`Couldn't quit: ${err}`, false));
+    await recovery.stop();
+    await quitApp().catch((err) => {
+      recovery.resume();
+      recovery.sync(state.docs);
+      showNotice(`Couldn't quit: ${err}`, false);
+    });
   } finally {
     quitting = false;
   }
@@ -1444,6 +1467,32 @@ function forgetRecent(path: string): void {
   localStorage.setItem(LS_RECENT, JSON.stringify(loadRecent().filter((p) => p !== path)));
 }
 
+// Offer back the text a skipped unsaved prompt left behind. The file can change
+// while the prompt is open; then the question is asked again as it now stands.
+async function offerRecovery(id: string, copy: Recovery): Promise<void> {
+  const saved = new Date(copy.savedAt);
+  const when = isNaN(saved.getTime())
+    ? "last time"
+    : saved.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  for (;;) {
+    const asked = state.docs.find((d) => d.id === id);
+    if (!asked) return;
+    const plan = planRecovery(copy, asked.existsOnDisk ? asked.diskContent : null);
+    let choice: "restore" | "discard" = "discard";
+    if (plan !== "none") {
+      closeMermaidZoom(); // the zoom overlay sits above the modal layer
+      choice = await confirmRecovery(asked.fileName, plan, when);
+      const now = state.docs.find((d) => d.id === id);
+      if (now && (now.diskContent !== asked.diskContent || now.existsOnDisk !== asked.existsOnDisk)) continue;
+    }
+    recovery.release(id);
+    if (choice === "restore") state = restoreEdits(state, id, copy.text);
+    else if (plan === "missing") { await closeTab(id); return; }
+    render();
+    return;
+  }
+}
+
 // `byHand`: the user opened it from inside Glance (Recent, a link), so no Claude
 // session owns it any more. Switching to a doc that's already in a tab isn't an
 // open and keeps its owner. Rust handles argv, Finder and File menu opens.
@@ -1451,9 +1500,29 @@ export async function openPath(requested: string, opts: { byHand?: boolean } = {
   const absPath = await canonical(requested);
   const already = state.docs.find((d) => d.absPath === absPath);
   if (already) { state = setActive(state, already.id); render(); return; }
-  const contents = await readFile(absPath);
+  await recovery.settled(absPath); // a copy being cleared mustn't be offered
+  const copy = await readRecovery(absPath).catch((err) => {
+    console.warn("readRecovery failed for", absPath, err);
+    return null;
+  });
+  let contents: string;
+  let missing = false;
+  try {
+    contents = await readFile(absPath);
+  } catch (err) {
+    if (!copy || !isNotFound(err)) throw err;
+    contents = copy.base;
+    missing = true;
+  }
   if (opts.byHand) void releaseDocOwner(absPath).catch(() => {});
-  state = openDoc(state, absPath, contents);
+  if (copy && !state.docs.some((d) => d.absPath === absPath)) {
+    recovery.hold(absPath, copy);
+    state = openDoc(state, absPath, contents);
+    if (missing) state = markRemoved(state, absPath);
+    void offerRecovery(absPath, copy);
+  } else {
+    state = openDoc(state, absPath, contents);
+  }
   // The tab can be closed while any of the awaits below is pending. closeTab
   // can only release watchers that exist by then, so each step checks and
   // releases its own.
@@ -2076,6 +2145,10 @@ export async function start(): Promise<void> {
       // A file gone since last time drops out of the session and the recent list.
       try { await openPath(p); } catch (err) { if (isNotFound(err)) forgetRecent(p); }
     }
+    // Usually in the session already; a crash can lose the saved tab list.
+    for (const p of await listRecoveries().catch(() => [])) {
+      try { await openPath(p); } catch (err) { console.warn("couldn't reopen", p, err); }
+    }
     // Launch files last, so the file just opened ends up as the active tab.
     for (const p of launchPaths) {
       try { await openPath(p); } catch (err) { showNotice(`Couldn't open ${p}: ${err}`, false); }
@@ -2190,9 +2263,12 @@ async function installUpdate(): Promise<boolean> {
       showNotice(`Glance ${p.handle.version} is installed and starts the next time you open Glance.`);
       return true;
     }
+    await recovery.stop();
     await relaunchApp();
     return true;
   } catch (err) {
+    recovery.resume();
+    recovery.sync(state.docs);
     progress?.close();
     showNotice(`Couldn't install the update. ${errorText(err)}`, false);
     return true;

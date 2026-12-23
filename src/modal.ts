@@ -141,6 +141,33 @@ export function confirmUnsaved(fileName: string): Promise<UnsavedChoice> {
   });
 }
 
+// Unsaved edits were left behind by an exit that skipped the unsaved prompt.
+// `when` says when they were made, already formatted. No Escape: a dismissed
+// prompt would leave a copy the next edit overwrites.
+export function confirmRecovery(
+  fileName: string, plan: "restore" | "conflict" | "missing", when: string,
+): Promise<"restore" | "discard"> {
+  return new Promise((resolve) => {
+    const m = openModal({ title: `Restore unsaved changes to ${fileName}?` });
+    const msg = document.createElement("p");
+    const lead = `Glance closed before your changes from ${when} were saved`;
+    msg.textContent = {
+      restore: `${lead}. If you don't restore them, they'll be deleted.`,
+      conflict: `${lead}, and the file has changed on disk since. Restoring yours leaves the file as it is until you save. Using the disk version deletes yours.`,
+      missing: `${lead}, and the file is no longer on disk. Restore them, then save to create the file again. If you don't, they'll be deleted.`,
+    }[plan];
+    m.body.appendChild(msg);
+
+    const done = (r: "restore" | "discard") => { m.close(); resolve(r); };
+    const discard = button(plan === "conflict" ? "Use disk version" : "Don't Restore");
+    const restore = button(plan === "conflict" ? "Restore mine" : "Restore", true);
+    discard.onclick = () => done("discard");
+    restore.onclick = () => done("restore");
+    m.footer.append(discard, restore);
+    restore.focus();
+  });
+}
+
 // Native window.prompt() is a no-op in the macOS WKWebview Tauri uses, so we
 // roll our own text-input modal. Resolves with the trimmed text, or null if
 // cancelled / left empty.

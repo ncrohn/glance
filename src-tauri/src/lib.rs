@@ -5,6 +5,7 @@ pub mod wake;
 mod cli;
 mod cli_install;
 mod commands;
+mod recovery;
 mod setup;
 mod watcher;
 mod wikilink;
@@ -310,6 +311,10 @@ pub fn run() {
             annotations::ensure_annotation_store,
             reviewed::read_reviewed,
             reviewed::write_reviewed,
+            recovery::read_recovery,
+            recovery::write_recovery,
+            recovery::clear_recovery,
+            recovery::list_recoveries,
             setup::list_integration_targets,
             setup::run_integration,
             set_show_in_finder_enabled,
@@ -465,7 +470,8 @@ pub fn run() {
             app.manage(WakeClaudeItem(wake_claude_item.clone()));
             // Custom, not PredefinedMenuItem::quit: the predefined item sends
             // terminate: straight to NSApp, which nothing here can intercept,
-            // so unsaved edits would be dropped without a prompt.
+            // so it would skip the unsaved prompt. The Dock's Quit and logout do
+            // the same; `recovery.rs` is what keeps the text there.
             let quit_item = MenuItem::with_id(
                 handle,
                 "quit",
