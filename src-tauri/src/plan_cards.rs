@@ -104,17 +104,20 @@ pub fn parse(plan: &str) -> Vec<PlanCard> {
     kept
 }
 
+/// An option without its "(recommended)" mark, in any case, and whether it had one.
+pub fn split_recommended(text: &str) -> (String, bool) {
+    match text.to_ascii_lowercase().find(RECOMMENDED) {
+        Some(at) => (format!("{}{}", text[..at].trim_end(), &text[at + RECOMMENDED.len()..]).trim().to_string(), true),
+        None => (text.trim().to_string(), false),
+    }
+}
+
 fn add_option(options: &mut Vec<String>, text: &str) {
-    let marked = text.to_ascii_lowercase().find(RECOMMENDED);
-    let text = match marked {
-        Some(at) => format!("{}{}", text[..at].trim_end(), &text[at + RECOMMENDED.len()..]),
-        None => text.to_string(),
-    };
-    let text = text.trim();
-    if text.is_empty() || options.iter().any(|o| o == text) {
+    let (text, recommended) = split_recommended(text);
+    if text.is_empty() || options.contains(&text) {
         return;
     }
-    options.insert(if marked.is_some() { 0 } else { options.len() }, text.to_string());
+    options.insert(if recommended { 0 } else { options.len() }, text);
 }
 
 fn is_from(a: &Annotation, source: &str) -> bool {

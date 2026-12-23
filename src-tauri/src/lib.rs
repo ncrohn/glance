@@ -5,7 +5,7 @@ pub mod plan;
 pub mod plan_cards;
 pub mod reviewed;
 pub mod wake;
-mod cli;
+pub mod cli;
 mod cli_install;
 mod commands;
 mod recovery;
@@ -246,6 +246,9 @@ fn navigation_guard() -> tauri::plugin::TauriPlugin<tauri::Wry> {
 /// in a Claude Code session makes that session the owner; any other open (a
 /// plain shell, Finder) leaves the doc with no owner, so it wakes nobody.
 fn record_owners(argv: &[String], paths: &[String]) {
+    if argv.iter().any(|a| a == cli::KEEP_OWNER_FLAG) {
+        return;
+    }
     let session = cli::session_from_argv(argv);
     for p in paths {
         match &session {

@@ -959,11 +959,54 @@ mod tests {
         let listed = tool_json(&handle_in(&home, "tools/call", &json!({ "name": "list_annotations", "arguments": { "path": path } })).unwrap().unwrap());
         assert_eq!(listed[0]["kind"], "decision");
 
+        let mut plain = args.clone();
+        plain["decisions"] = json!([]);
+        let path = tool_json(&call(&plain))["path"].as_str().unwrap().to_string();
+        let elsewhere = home.join("project");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let list = |path: &str| handle_in(&elsewhere, "tools/call", &json!({ "name": "list_annotations", "arguments": { "path": path } })).unwrap().unwrap();
+        assert_eq!(tool_json(&list(&path)), json!([]), "a debrief with no cards is still in scope");
+        let private = home.join("private.md");
+        std::fs::write(&private, "x").unwrap();
+        assert_eq!(list(&private.to_string_lossy())["isError"], true);
+
         let mut bad = args.clone();
         bad["claims"][0]["basis"] = "sure".into();
         let err = call(&bad);
         assert_eq!(err["isError"], true);
         assert!(err["content"][0]["text"].as_str().unwrap().contains("unknown variant"), "{err}");
+    }
+
+    #[test]
+    fn the_live_session_owns_a_debrief_and_nothing_else() {
+        use glance_lib::wake::{owner_in, record_owner_in};
+        let base = std::env::temp_dir().join(format!("glance-test-mcp-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("debriefs")).unwrap();
+        let doc = base.join("debriefs/a.md").to_string_lossy().into_owned();
+        let other = base.join("b.md").to_string_lossy().into_owned();
+        for p in [&doc, &other] {
+            std::fs::write(p, "x").unwrap();
+            record_owner_in(&base, p, "before-clear").unwrap();
+        }
+        let result = |path: &str| json!({ "path": path, "opened": true }).to_string();
+        let event = |response: Value| json!({ "session_id": "live", "tool_response": response }).to_string();
+
+        for response in [
+            json!([{ "type": "text", "text": result(&doc) }]),
+            json!({ "content": [{ "type": "text", "text": result(&doc) }] }),
+            json!(result(&doc)),
+        ] {
+            record_owner_in(&base, &doc, "before-clear").unwrap();
+            own_debrief(&base, &event(response.clone()));
+            assert_eq!(owner_in(&base, &doc).as_deref(), Some("live"), "{response}");
+        }
+        own_debrief(&base, &event(json!(result(&other))));
+        assert_eq!(owner_in(&base, &other).as_deref(), Some("before-clear"), "not a debrief");
+        for input in ["", "{}", r#"{"session_id":"live"}"#, r#"{"session_id":"live","tool_response":"plain"}"#] {
+            assert_eq!(own_debrief(&base, input), None);
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     fn ann(id: &str, quote: &str, status: &str) -> Annotation {
@@ -2158,7 +2201,7 @@ fn tool_schemas() -> Value {
         },
         {
             "name": "debrief",
-            "description": "End a big task with a one-page debrief the user reads in Glance: the outcome, what they need to decide, and the evidence behind each claim. Glance writes and opens the document, and each decision becomes a card they answer with a click. Write for someone who did not follow the work: plain words, one idea per item, no names you made up along the way. When the user answers, you get a line naming the comments: read them with list_annotations, act on them, and resolve each with a note. If the answers change the outcome, call this again with `revise` and drop the decisions they settled.",
+            "description": "Write a one-page debrief the user reads in Glance after a big task: the outcome, what they need to decide, and the evidence behind each claim. Call it when the user asks for a debrief, or when this server's instructions ask for one. Glance writes and opens the document, and each decision becomes a card they answer with a click. Write for someone who did not follow the work: plain words, one idea per item, no names you made up along the way. The result says whether you'll be told when the user answers. Once they have, read the answers with list_annotations, act on them, and resolve each with a note. If the answers change the outcome, call this again with `revise` and drop the decisions they settled.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2226,8 +2269,8 @@ fn project_root(cwd: &Path, home: Option<&Path>) -> Option<PathBuf> {
 
 /// Validate a tool's `path` (see `canonical_doc_path`), fold in any store an
 /// older glance-mcp filed under the literal `~/…` spelling, and refuse a doc
-/// that is neither inside `root` (see `project_root`) nor already commented on
-/// in Glance. Without the scope check, quoting and context would read any text
+/// that is neither inside `root` (see `project_root`), a debrief, nor already
+/// commented on in Glance. Without the scope check, quoting and context would read any text
 /// file.
 ///
 /// The path is resolved once. The scope check, the read and the store key all
@@ -2248,7 +2291,8 @@ fn doc_path_arg(raw: &str, root: Option<&Path>) -> Result<DocPath, String> {
         adopt_alias_store(raw, key)?;
     }
     let in_root = matches!((root, &location), (Some(r), Some(l)) if l.starts_with(r));
-    if !in_root && !key.is_some_and(|k| has_annotations(&spelled, &k)) {
+    let ours = matches!((glance_lib::wake::glance_dir(), &location), (Some(b), Some(l)) if glance_lib::debrief::is_debrief(&b, l));
+    if !in_root && !ours && !key.is_some_and(|k| has_annotations(&spelled, &k)) {
         return Err(format!("Glance only works with documents in this project or ones with Glance comments: {raw}"));
     }
     let canonical = canonical_doc_path(raw, resolved)?;
@@ -2371,8 +2415,15 @@ fn write_debrief(args: &Value) -> Result<Value, String> {
     let debrief: glance_lib::debrief::Debrief = serde_json::from_value(args.clone()).map_err(|e| e.to_string())?;
     let base = glance_lib::wake::glance_dir().ok_or("no home directory")?;
     let (path, store) = glance_lib::debrief::write_in(&base, &debrief, &glance_lib::debrief::today(), pid_alive)?;
-    let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| glance_lib::wake::valid_session_id(s)).map(|s| format!("--session={s}"));
-    let opened = open_in_glance(&session.iter().map(String::as_str).chain([path.as_str()]).collect::<Vec<_>>());
+    // This id can be out of date: Claude Code doesn't update it after `/clear`.
+    // `--own` replaces it once this call returns, so the app must not record an
+    // owner of its own, which could land after that.
+    let session = std::env::var("CLAUDE_CODE_SESSION_ID").ok().filter(|s| glance_lib::wake::valid_session_id(s));
+    let _ = match &session {
+        Some(s) => glance_lib::wake::record_owner_in(&base, &path, s),
+        None => glance_lib::wake::clear_owner_in(&base, &path),
+    };
+    let opened = open_in_glance(&[glance_lib::cli::KEEP_OWNER_FLAG, &path]);
     let decisions: Vec<Value> = store
         .annotations
         .iter()
@@ -2384,7 +2435,45 @@ fn write_debrief(args: &Value) -> Result<Value, String> {
     } else {
         "Glance didn't open it, so give the user the path along with the outcome."
     };
-    Ok(text_result(json!({ "path": path, "opened": opened, "decisions": decisions, "next": next })))
+    let answers = if session.is_some() {
+        "You'll get a line naming the comments when the user answers."
+    } else {
+        "Nothing tells you when the user answers, so ask them to say when they have, then call list_annotations."
+    };
+    Ok(text_result(json!({ "path": path, "opened": opened, "decisions": decisions, "next": next, "answers": answers })))
+}
+
+/// The debrief a `PostToolUse` event for the `debrief` tool wrote. The path is
+/// in the tool's JSON text, wherever the client nests that in the event.
+fn written_debrief(base: &Path, response: &Value) -> Option<String> {
+    match response {
+        Value::String(s) => serde_json::from_str::<Value>(s).ok().filter(|v| !v.is_string()).and_then(|v| written_debrief(base, &v)),
+        Value::Array(items) => items.iter().find_map(|v| written_debrief(base, v)),
+        Value::Object(map) => match map.get("path").and_then(Value::as_str) {
+            Some(path) => glance_lib::debrief::is_debrief(base, Path::new(path)).then(|| path.to_string()),
+            None => map.values().find_map(|v| written_debrief(base, v)),
+        },
+        _ => None,
+    }
+}
+
+/// Make the session in a hook event the owner of the debrief it just wrote.
+fn own_debrief(base: &Path, input: &str) -> Option<()> {
+    let session = event_session(input)?;
+    let event: Value = serde_json::from_str(input).ok()?;
+    let doc = written_debrief(base, event.get("tool_response")?)?;
+    glance_lib::wake::record_owner_in(base, &doc, &session).ok()
+}
+
+/// `glance-mcp --own`: run by the `PostToolUse` hook for `debrief`. Hooks get
+/// the live session id, which this server's environment may not have. Always
+/// exits 0.
+fn run_own() {
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    if let Some(base) = glance_lib::wake::glance_dir() {
+        let _ = own_debrief(&base, &input);
+    }
 }
 
 fn call_tool(name: &str, args: &Value, root: Option<&Path>) -> Result<Value, String> {
@@ -2678,6 +2767,10 @@ fn main() {
     }
     if argv.get(1).map(String::as_str) == Some("--idle") {
         run_idle();
+        return;
+    }
+    if argv.get(1).map(String::as_str) == Some("--own") {
+        run_own();
         return;
     }
     if argv.get(1).map(String::as_str) == Some("--plan") {

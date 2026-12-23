@@ -4,7 +4,7 @@
 //! task was. Its decisions and risks become cards through [`crate::plan_cards`].
 
 use crate::annotations::{doc_key, mutate_store, now_iso8601, sha1_hex, write_atomic, AnnotationStore};
-use crate::plan_cards;
+use crate::plan_cards::{self, PlanCard};
 use serde::Deserialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -65,10 +65,31 @@ pub struct Debrief {
 fn one_line(s: &str) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ").replace("```", "`").replace("~~~", "~");
     let mut rest = s.as_str();
-    while let Some(r) = ["- ", "* ", "+ ", "> ", "#"].iter().find_map(|m| rest.strip_prefix(m)) {
-        rest = r.trim_start();
+    loop {
+        let hashless = rest.trim_start_matches('#');
+        let heading = hashless.len() < rest.len() && (hashless.is_empty() || hashless.starts_with(' '));
+        let next = if heading { Some(hashless) } else { ["- ", "* ", "+ ", "> "].iter().find_map(|m| rest.strip_prefix(m)) };
+        match next {
+            Some(r) => rest = r.trim_start(),
+            None => return rest.to_string(),
+        }
     }
-    rest.to_string()
+}
+
+/// `text` as a paragraph of its own: a leading "1." or "1)" is escaped, so it
+/// reads the same but doesn't start a list.
+fn paragraph(text: &str) -> String {
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 && text[digits..].starts_with(['.', ')']) {
+        return format!("{}\\{}", &text[..digits], &text[digits..]);
+    }
+    text.to_string()
+}
+
+/// The cards in a rendered debrief. Its title is blanked first, so one that
+/// reads "Risks" doesn't open a section; line numbers stay the same.
+fn cards(text: &str) -> Vec<PlanCard> {
+    plan_cards::parse(text.find('\n').map_or("", |end| &text[end..]))
 }
 
 fn field(name: &str, value: &str, max: usize) -> Result<String, String> {
@@ -98,7 +119,7 @@ impl Debrief {
         if self.claims.is_empty() {
             return Err("claims is empty; list what the outcome rests on".into());
         }
-        let mut out = format!("# {}\n\n{}\n", field("title", &self.title, MAX_TITLE)?, field("outcome", &self.outcome, MAX_OUTCOME)?);
+        let mut out = format!("# {}\n\n{}\n", field("title", &self.title, MAX_TITLE)?, paragraph(&field("outcome", &self.outcome, MAX_OUTCOME)?));
         if !self.decisions.is_empty() {
             out.push_str(&format!("\n## {}\n", plan_cards::DECISIONS_HEADING));
         }
@@ -111,12 +132,16 @@ impl Debrief {
             if !(2..=plan_cards::MAX_OPTIONS).contains(&d.options.len()) {
                 return Err(format!("\"{question}\" needs 2 to {} options, your recommendation first", plan_cards::MAX_OPTIONS));
             }
-            out.push_str(&format!("\n- {question}\n\n  {}\n\n", field("a decision's context", &d.context, MAX_TEXT)?));
+            out.push_str(&format!("\n- {question}\n\n  {}\n\n", paragraph(&field("a decision's context", &d.context, MAX_TEXT)?)));
             let mut options: Vec<String> = Vec::new();
             for o in &d.options {
-                let option = field("an option", &o.replace(plan_cards::RECOMMENDED, ""), MAX_OPTION)?;
+                let (option, recommended) = plan_cards::split_recommended(o);
+                let option = field("an option", &option, MAX_OPTION)?;
                 if options.contains(&option) {
                     return Err(format!("option \"{option}\" is listed twice"));
+                }
+                if recommended && !options.is_empty() {
+                    return Err(format!("\"{option}\" is marked recommended; put it first"));
                 }
                 let mark = if options.is_empty() { format!(" {}", plan_cards::RECOMMENDED) } else { String::new() };
                 out.push_str(&format!("  - {option}{mark}\n"));
@@ -178,6 +203,13 @@ fn written_path(doc: &Path) -> Option<PathBuf> {
     Some(doc.parent()?.join(".written").join(doc.file_name()?))
 }
 
+/// Whether `path` is a file in `base`'s debriefs folder.
+pub fn is_debrief(base: &Path, path: &Path) -> bool {
+    let dir = std::fs::canonicalize(base.join("debriefs")).ok();
+    let path = std::fs::canonicalize(path).ok();
+    matches!((dir, path), (Some(d), Some(p)) if p.parent() == Some(d.as_path()) && p.extension().is_some_and(|e| e == "md"))
+}
+
 fn create(dir: &Path, date: &str, title: &str, text: &str) -> Result<PathBuf, String> {
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let stem = format!("{date}-{}", slug(title));
@@ -197,8 +229,7 @@ fn create(dir: &Path, date: &str, title: &str, text: &str) -> Result<PathBuf, St
 fn revisable(base: &Path, raw: &str, alive: impl Fn(u32) -> bool) -> Result<PathBuf, String> {
     let not_ours = || format!("'revise' must be the path of an earlier debrief: {raw}");
     let path = std::fs::canonicalize(raw).map_err(|_| not_ours())?;
-    let dir = std::fs::canonicalize(base.join("debriefs")).map_err(|_| not_ours())?;
-    if path.parent() != Some(dir.as_path()) || path.extension().is_none_or(|e| e != "md") {
+    if !is_debrief(base, &path) {
         return Err(not_ours());
     }
     if crate::wake::unsaved_pid_in(base, &path.to_string_lossy()).is_some_and(alive) {
@@ -228,7 +259,7 @@ pub fn write_in(base: &Path, debrief: &Debrief, date: &str, alive: impl Fn(u32) 
         write_atomic(&p, sha1_hex(&text).as_bytes())?;
     }
     let doc = doc_key(&path.to_string_lossy());
-    let cards = plan_cards::parse(&text);
+    let cards = cards(&text);
     let store = mutate_store(&doc, |s| {
         plan_cards::sync_from(s, "debrief", &cards, &now_iso8601());
         s.clone()
@@ -268,7 +299,7 @@ mod tests {
         assert!(at("## Decisions for you") < at("## Risks") && at("## Risks") < at("## Still open") && at("## Still open") < at("## Evidence"));
         assert!(at("**Checked:** `cargo bench") < at("**Not checked:** No large") && at("**Not checked:** No large") < at("**Inferred:** Lookups"));
 
-        let cards = plan_cards::parse(&text);
+        let cards = cards(&text);
         assert_eq!(cards.iter().map(|c| c.kind).collect::<Vec<_>>(), ["decision", "risk"]);
         assert_eq!(cards[0].text, "Where should the index live?");
         assert_eq!(cards[0].options, ["SQLite", "A JSON file"]);
@@ -288,6 +319,8 @@ mod tests {
         assert!(bad(|d| d.decisions[0].context.clear()).contains("context is empty"));
         assert!(bad(|d| d.decisions[0].options.truncate(1)).contains("2 to 4 options"));
         assert!(bad(|d| d.decisions[0].options[1] = "SQLite (recommended)".into()).contains("listed twice"));
+        assert!(bad(|d| d.decisions[0].options[1] = "SQLite (Recommended)".into()).contains("listed twice"));
+        assert!(bad(|d| d.decisions[0].options[1] = "JSON (Recommended)".into()).contains("put it first"));
         assert!(bad(|d| d.decisions.push(d.decisions[0].clone())).contains("asked twice"));
         assert!(serde_json::from_value::<Debrief>(serde_json::json!({ "title": "t", "outcome": "o" })).is_err());
     }
@@ -297,9 +330,54 @@ mod tests {
         let mut d = sample();
         d.decisions[0].context = "- one\n## Risks\n```\n- two".into();
         d.risks = vec!["# Loud\nrisk".into()];
-        let cards = plan_cards::parse(&d.render().unwrap());
+        let cards = cards(&d.render().unwrap());
         assert_eq!(cards.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["Where should the index live?", "Loud risk"]);
         assert_eq!(cards[0].options, ["SQLite", "A JSON file"]);
+    }
+
+    #[test]
+    fn numbered_context_is_not_an_option() {
+        for context in ["1. Rebuilt today.", "1) Rebuilt today.", "2025. Was slow.", "* 1. Rebuilt today."] {
+            for n in 2..=plan_cards::MAX_OPTIONS {
+                let mut d = sample();
+                d.decisions[0].context = context.into();
+                d.decisions[0].options = (0..n).map(|i| format!("Option {i}")).collect();
+                let text = d.render().unwrap();
+                assert_eq!(cards(&text)[0].options, d.decisions[0].options, "{text}");
+            }
+        }
+        assert_eq!(paragraph("1. Rebuilt"), "1\\. Rebuilt");
+        assert_eq!(paragraph("2025 was slow"), "2025 was slow");
+    }
+
+    #[test]
+    fn a_capitalised_mark_is_dropped() {
+        let mut d = sample();
+        d.decisions[0].options[0] = "SQLite (Recommended)".into();
+        let text = d.render().unwrap();
+        assert!(text.contains("  - SQLite (recommended)\n  - A JSON file\n"), "{text}");
+        assert_eq!(cards(&text)[0].options, ["SQLite", "A JSON file"]);
+    }
+
+    #[test]
+    fn issue_references_keep_their_hash() {
+        assert_eq!(one_line("#94 passes CI"), "#94 passes CI");
+        assert_eq!(one_line("## Loud"), "Loud");
+        assert_eq!(one_line("- # Loud"), "Loud");
+        assert_eq!(one_line("##"), "");
+    }
+
+    #[test]
+    fn a_title_that_names_a_section_pins_nothing() {
+        let mut d = sample();
+        d.decisions.clear();
+        d.risks.clear();
+        for title in ["Risks", "Decisions for you"] {
+            d.title = title.into();
+            assert_eq!(cards(&d.render().unwrap()), []);
+        }
+        let text = sample().render().unwrap();
+        assert_eq!(text.lines().nth(cards(&text)[0].line - 1), Some("- Where should the index live?"));
     }
 
     #[test]
