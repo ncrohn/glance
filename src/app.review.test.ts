@@ -56,7 +56,11 @@ vi.mock("./ipc", () => ({
     return { docPath: p, annotations: env.annotations.get(p) ?? [] };
   },
   addStoredAnnotation: storeOp, removeStoredAnnotation: storeOp,
-  updateStoredAnnotation: storeOp, addStoredReply: storeOp,
+  updateStoredAnnotation: async (p: string, id: string, patch: Partial<Annotation>) => {
+    await storeOp();
+    env.annotations.set(p, (env.annotations.get(p) ?? []).map((a) => (a.id === id ? { ...a, ...patch } : a)));
+  },
+  addStoredReply: storeOp,
   resolveAnchors: async () => [],
   ensureAnnotationStore: async (p: string) => "/store" + p,
   watchAnnotations: async () => {}, onAnnotationsChanged: on("annotations-changed"),
@@ -184,5 +188,24 @@ describe("saving a deleted doc", () => {
     await flush();
     expect(modalText()).not.toContain("changed on disk");
     expect(env.writes).toEqual([["/a.md", "UNSAVED hello\n"]]);
+  });
+});
+
+describe("reasons for changes", () => {
+  const reason = (id: string, extra: Partial<Annotation> = {}): Annotation => ({
+    id, number: 1, quote: "ten", prefix: "", suffix: "", lineHint: { start: 1, end: 1 }, note: "why", status: "open", author: "claude", createdAt: "t", kind: "change", ...extra,
+  });
+  const review = () => document.querySelector<HTMLButtonElement>(".review-btn");
+
+  it("Mark reviewed files the reasons away and keeps one you answered open", async () => {
+    env.fs.set("/a.md", "ten\n");
+    env.annotations.set("/a.md", [reason("r"), reason("asked", { replies: [{ author: "user", text: "says who?", createdAt: "t" }] })]);
+    env.launch = ["/a.md"];
+    await boot();
+    expect(review()).not.toBeNull();
+    review()!.click();
+    await flush();
+    expect(env.annotations.get("/a.md")!.map((a) => [a.id, a.status, a.resolvedBy])).toEqual([["r", "resolved", "user"], ["asked", "open", undefined]]);
+    expect(review()).toBeNull();
   });
 });

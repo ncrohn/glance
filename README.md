@@ -111,6 +111,10 @@ Each decision is a card. Click an option or reply in your own words, and the Cla
 
 Debriefs are kept in `~/.glance/debriefs/`. Claude won't replace one you've edited. **Glance ▸ Ask Claude to debrief big tasks** controls whether Claude does this unprompted, starting with your next session. With it off, you can still ask for one.
 
+### Why something changed
+
+When Claude revises a document you're reviewing, it says why. A **why** chip appears beside each change it explained, and **Why it changed** in the comments rail lists the reasons, each with the comment of yours that prompted it, if there was one. Reply to a reason to question it, and it becomes an open comment. **Mark reviewed** clears them into Resolved.
+
 ### Review loop
 
 1. Open a markdown file with `mdview`.
@@ -127,8 +131,8 @@ Debriefs are kept in `~/.glance/debriefs/`. Claude won't replace one you've edit
 | `list_annotations` | List annotations on a file, ordered by `number`; filters by status (default: `open`). |
 | `get_annotation` | Fetch one annotation by id with its current line range, quoted text, replies, and three lines of context before and after (`context.before` / `context.after`). |
 | `reply_annotation` | Append a Claude reply to an annotation's thread without resolving it. |
-| `resolve_annotation` | Mark an annotation resolved after applying the change; an optional `note` is appended to the thread as Claude's reply. |
-| `add_annotation` | Attach a one-line note to a verbatim `quote` from the file as a Claude-authored pointer. `kind: "decision"` with 2 to 4 `options` (recommendation first) makes it a question answered with a click; `kind: "risk"` makes it a warning. Both are pinned above the other comments. Fails if the quote is not in the file; returns the stored view with its `number`. |
+| `resolve_annotation` | Mark an annotation resolved after applying the change; an optional `note` is appended to the thread as Claude's reply. `changed`, a verbatim quote of the new text, also shows the note and the comment beside that change. |
+| `add_annotation` | Attach a one-line note to a verbatim `quote` from the file as a Claude-authored pointer. `kind: "decision"` with 2 to 4 `options` (recommendation first) makes it a question answered with a click; `kind: "risk"` makes it a warning. Both are pinned above the other comments. `kind: "change"` makes it the reason for an edit, which stays out of the open list until you reply. Fails if the quote is not in the file; returns the stored view with its `number`. |
 | `debrief` | Write a one-page debrief from an outcome, decisions, risks, open items and claims with their evidence, pin its cards, and open it. `revise` replaces an earlier one. |
 
 Every view carries `number`, the stable number Glance shows in the rail and gutter, so Claude can say "comment 3" instead of quoting an id, and `replies`, the thread under the note.

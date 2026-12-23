@@ -22,7 +22,7 @@ import {
 } from "./ipc";
 import { classifyLink, dirname, headingSlugs, parseWikilink, resolveLocalPath, slugify } from "./links";
 import {
-  addAnnotation, removeAnnotation, patchAnnotation, appendReply, genId, type Annotation, type AnnotationPatch,
+  addAnnotation, removeAnnotation, patchAnnotation, appendReply, genId, isUnansweredReason, type Annotation, type AnnotationPatch,
 } from "./annotations";
 import { captureSelection } from "./anchor-capture";
 import { resolveOpenTarget } from "./ipc";
@@ -40,7 +40,7 @@ import {
   renderRail, applyHighlights, mountSelectionToolbar, assignMarkers, markerColor, linkAnnotationHovers, pulseBlock,
   focusRailCard, parseRailPref,
 } from "./annotation-ui";
-import { annotationIdSelector } from "./annotation-ui";
+import { annotationIdSelector, groupAnnotations } from "./annotation-ui";
 import { relayoutGutterMarkers } from "./annotation-ui";
 import { mountBlockEditor, mountEditor, type BlockEditorHandle, type EditorHandle } from "./editor";
 import { appendTarget, caretInSource, fenceBody, sliceLines, spliceLines, splicedCount, trimBlankTail } from "./block-edit";
@@ -1018,16 +1018,28 @@ function renderActions(): void {
     notice.title = NOT_LISTENING;
     host.appendChild(notice);
   }
-  if (hasUnreviewedChanges(doc)) {
+  const reasons = doc.annotations.filter((a) => a.status === "open" && isUnansweredReason(a));
+  if (hasUnreviewedChanges(doc) || groupAnnotations(reasons, doc.resolutions).reasons.length) {
     const review = el("button", "review-btn", "Mark reviewed");
     review.onclick = () => {
       state = markReviewed(state, doc.id);
       const reviewed = getActive(state);
       if (reviewed) void writeReviewed(reviewed.absPath, reviewed.reviewedContent);
+      if (reviewed) fileReasons(reviewed);
       render();
     };
     host.appendChild(review);
   }
+}
+
+// Reviewed changes need no explaining: their reasons go to Resolved.
+function fileReasons(doc: Doc): void {
+  const before = doc.annotations;
+  const read = before.filter((a) => a.status === "open" && isUnansweredReason(a));
+  if (!read.length) return;
+  const patch: AnnotationPatch = { status: "resolved", resolvedBy: "user", resolvedAt: new Date().toISOString() };
+  state = setDocAnnotations(state, doc.absPath, read.reduce((list, a) => patchAnnotation(list, a.id, patch), before));
+  void persistComments(doc.absPath, before, Promise.all(read.map((a) => updateStoredAnnotation(doc.absPath, a.id, patch))));
 }
 
 function renderContent(): void {

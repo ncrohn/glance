@@ -27,10 +27,19 @@ export interface Annotation {
   replies?: Reply[];
   // Claude's cards that ask or warn. A decision's `options` list the
   // recommended one first; the user answers with a reply.
-  kind?: "decision" | "risk";
+  // A "change" says why Claude changed the quoted text.
+  kind?: "decision" | "risk" | "change";
   options?: string[];
   // "plan" on a card read from a plan's own text.
   source?: string;
+  // On a "change": id of the comment that asked for it.
+  answers?: string;
+}
+
+/** Claude's reason for a change, which asks nothing of anyone. Once the user
+ *  answers it, it is a comment like any other. */
+export function isUnansweredReason(a: Annotation): boolean {
+  return a.kind === "change" && !(a.replies ?? []).some((r) => r.author === "user");
 }
 
 /** Who the thread is waiting to hear from is the other one. */

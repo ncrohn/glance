@@ -1,4 +1,4 @@
-import { lastAuthor, pickedOption, type AnchorKind, type Annotation, type Reply, type Resolution } from "./annotations";
+import { isUnansweredReason, lastAuthor, pickedOption, type AnchorKind, type Annotation, type Reply, type Resolution } from "./annotations";
 import { locateQuote } from "./annotation-highlight";
 import { toVisible } from "./markdown-visible";
 
@@ -41,7 +41,7 @@ export function assignMarkers(
 ): Map<string, Marker> {
   const map = new Map<string, Marker>();
   for (const a of annotations) {
-    if (a.status !== "open" || resolutions[a.id]?.startLine == null) continue;
+    if (a.status !== "open" || isUnansweredReason(a) || resolutions[a.id]?.startLine == null) continue;
     map.set(a.id, { number: a.number, color: markerColor(a.number) });
   }
   return map;
@@ -66,6 +66,7 @@ export function annotationsForBlock(
 
 export interface Grouped {
   open: Annotation[];
+  reasons: Annotation[];
   resolved: Annotation[];
   orphaned: Annotation[];
 }
@@ -80,28 +81,36 @@ function byCreatedThenId(x: Annotation, y: Annotation): number {
  *  resolution is "orphaned" is shown in the orphaned group. Open is in
  *  document order (unresolved lines last); orphaned is newest first;
  *  resolved is most recently resolved first (createdAt when resolvedAt is
- *  missing, as on stores written before it existed). */
+ *  missing, as on stores written before it existed). Reasons for changes are
+ *  in document order, and drop out once the text they explain is gone. */
 export function groupAnnotations(
   list: Annotation[],
   resolutions: Record<string, Resolution>,
 ): Grouped {
-  const g: Grouped = { open: [], resolved: [], orphaned: [] };
+  const g: Grouped = { open: [], reasons: [], resolved: [], orphaned: [] };
   for (const a of list) {
     if (a.status === "resolved") { g.resolved.push(a); continue; }
+    if (isUnansweredReason(a)) {
+      const anchor = resolutions[a.id]?.anchor;
+      if (anchor !== "drifted" && anchor !== "orphaned") g.reasons.push(a);
+      continue;
+    }
     if (resolutions[a.id]?.anchor === "orphaned" || a.status === "orphaned") {
       g.orphaned.push(a);
       continue;
     }
     g.open.push(a);
   }
-  g.open.sort((x, y) => {
+  const inDocOrder = (x: Annotation, y: Annotation) => {
     const lx = resolutions[x.id]?.startLine ?? null;
     const ly = resolutions[y.id]?.startLine ?? null;
     if (lx == null && ly != null) return 1;
     if (lx != null && ly == null) return -1;
     if (lx != null && ly != null && lx !== ly) return lx - ly;
     return byCreatedThenId(x, y);
-  });
+  };
+  g.open.sort(inDocOrder);
+  g.reasons.sort(inDocOrder);
   const newestFirst = (x: Annotation, y: Annotation) => -byCreatedThenId(x, y);
   g.orphaned.sort(newestFirst);
   g.resolved.sort((x, y) => {
@@ -111,6 +120,19 @@ export function groupAnnotations(
     return newestFirst(x, y);
   });
   return g;
+}
+
+export interface Prompt { label: string; text: string }
+
+/** What the user said that led to a change: their comment, or their answer on a
+ *  card of Claude's. Null when Claude made it unasked, or the comment is gone. */
+export function promptFor(a: Annotation, list: Annotation[]): Prompt | null {
+  const asked = a.answers ? list.find((x) => x.id === a.answers) : undefined;
+  if (!asked) return null;
+  const picked = pickedOption(asked);
+  if (picked != null) return { label: `Your pick on ${asked.number}`, text: picked };
+  const said = asked.author === "user" ? asked.note : (asked.replies ?? []).filter((r) => r.author === "user").pop()?.text;
+  return said ? { label: `Your comment ${asked.number}`, text: said } : null;
 }
 
 export type RailPref = "open" | "collapsed";
@@ -238,7 +260,11 @@ export function renderRail(
 
   const bar = el("div", "rail-bar");
   if (!collapsed) bar.appendChild(el("span", "rail-title", "Comments"));
-  bar.appendChild(el("span", "rail-count", `${g.open.length} open`));
+  const counts = [
+    g.open.length || !g.reasons.length ? `${g.open.length} open` : null,
+    g.reasons.length ? `${g.reasons.length} ${g.reasons.length === 1 ? "reason" : "reasons"}` : null,
+  ];
+  bar.appendChild(el("span", "rail-count", counts.filter(Boolean).join(" · ")));
   if (!collapsed) bar.appendChild(el("span", "note-spacer"));
   const toggle = el("button", "rail-collapse", collapsed ? "›" : "‹");
   toggle.title = collapsed ? "Show comments" : "Hide comments";
@@ -257,6 +283,8 @@ export function renderRail(
       if (m.anchor === "drifted") card.classList.add("drifted");
       if (m.author === "claude") card.classList.add("by-claude");
       if (m.kind) card.classList.add(`kind-${m.kind}`);
+      const reason = isUnansweredReason(a);
+      if (reason) card.classList.add("reason");
       card.dataset.annotationId = a.id;
       if (m.color) card.style.setProperty("--anno-color", m.color);
 
@@ -264,14 +292,19 @@ export function renderRail(
       if (m.done) head.appendChild(el("span", "note-chip done", "✓"));
       else if (m.number != null) head.appendChild(el("span", "note-chip", markerLabel(m.number)));
       head.appendChild(el("span", "note-line", m.line));
-      if (m.author === "claude") head.appendChild(el("span", "note-tag", "Claude"));
+      if (m.author === "claude" && !reason) head.appendChild(el("span", "note-tag", "Claude"));
+      if (reason) {
+        const what = el("span", "note-changed", toVisible(m.quote));
+        what.title = a.quote;
+        head.appendChild(what);
+      }
       const reanchorable = m.anchor === "drifted" || m.anchor === "orphaned";
       if (m.tag) {
         const tag = el("span", "note-tag", m.tag);
         if (reanchorable) tag.title = "Select text in the document, then click ⌖ to re-anchor";
         head.appendChild(tag);
       }
-      head.appendChild(el("span", "note-spacer"));
+      if (!reason) head.appendChild(el("span", "note-spacer"));
       const actions = el("div", "note-actions");
       const action = (glyph: string, title: string, run: () => void) => {
         const btn = el("button", "note-action", glyph);
@@ -333,16 +366,23 @@ export function renderRail(
         action("↺", "Reopen", () => handlers.onReopen(a));
       } else {
         if (reanchorable) action("⌖", "Re-anchor to selection", () => handlers.onReanchor(a));
-        action("✓", "Resolve", () => handlers.onResolve(a));
-        action("✎", "Edit", () => handlers.onEdit(a));
+        action("✓", reason ? "Dismiss" : "Resolve", () => handlers.onResolve(a));
+        if (!reason) action("✎", "Edit", () => handlers.onEdit(a));
         action("↩", "Reply", () => openReplyBox().focus());
-        action("×", "Delete", () => handlers.onRemove(a));
+        if (!reason) action("×", "Delete", () => handlers.onRemove(a));
       }
       head.appendChild(actions);
       card.appendChild(head);
 
       const noteEl = el("div", "note-text", m.kind ? toVisible(m.note) : m.note);
       card.appendChild(noteEl);
+      const prompt = promptFor(a, list);
+      if (prompt) {
+        const row = el("div", "note-prompt");
+        row.append(el("span", "note-prompt-label", prompt.label), el("span", "note-prompt-text", prompt.text));
+        row.title = prompt.text;
+        card.appendChild(row);
+      }
       if (m.kind === "decision" && m.options.length) {
         const options = el("div", "note-options");
         options.setAttribute("role", "group");
@@ -360,7 +400,7 @@ export function renderRail(
       }
       const drafting = replyDrafts.has(a.id);
       if (m.replies.length || !m.done || drafting) card.appendChild(replies);
-      if (m.quote && a.quote !== a.note) card.appendChild(el("div", "note-quote", m.quote));
+      if (m.quote && a.quote !== a.note && !reason) card.appendChild(el("div", "note-quote", m.quote));
       card.onclick = () => handlers.onScrollTo(a);
       host.appendChild(card);
       if (drafting) {
@@ -388,7 +428,8 @@ export function renderRail(
   // Pinned so a skim of a long document still meets them first.
   section("Decisions", g.open.filter((a) => a.kind === "decision"), "open");
   section("Risks", g.open.filter((a) => a.kind === "risk"), "open");
-  section("Open", g.open.filter((a) => !a.kind), "open");
+  section("Open", g.open.filter((a) => !a.kind || a.kind === "change"), "open");
+  section("Why it changed", g.reasons, "open");
   section("Orphaned", g.orphaned, "orphaned");
 
   if (g.resolved.length) {
@@ -453,6 +494,16 @@ export function applyHighlights(
       };
     }
     placeGutterMarker(renderedEl, marks[0] ?? block, marker, id, r.anchor, a.author, placed, onActivate);
+  }
+  // Reasons get a gutter mark only: the change itself is already tinted.
+  for (const a of groupAnnotations(annotations, resolutions).reasons) {
+    const r = resolutions[a.id];
+    const block = r?.startLine != null ? blockAtLine(renderedEl, r.startLine) : null;
+    if (!block) continue;
+    const chip = placeGutterMarker(renderedEl, block, { number: a.number, color: "var(--accent)" }, a.id, r.anchor, a.author, placed, onActivate);
+    chip.classList.add("reason");
+    chip.textContent = "why";
+    chip.title = a.note;
   }
   layoutGutterLanes(renderedEl, placed);
 }
@@ -564,7 +615,7 @@ function placeGutterMarker(
   author: Annotation["author"],
   placed: PlacedMarker[],
   onActivate?: (id: string) => void,
-): void {
+): HTMLElement {
   const top = topWithin(renderedEl, anchorEl);
   const lane = laneFor(top, placed);
 
@@ -578,6 +629,7 @@ function placeGutterMarker(
   renderedEl.appendChild(chip);
   markerAnchors.set(chip, anchorEl);
   placed.push({ top, lane, chip });
+  return chip;
 }
 
 // Each marker's anchor, so `relayoutGutterMarkers` can re-measure without

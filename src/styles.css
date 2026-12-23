@@ -1540,6 +1540,13 @@ body.sidebar-mode #rail:not(.collapsed) {
   color: var(--anno-color, var(--accent));
   border: 2px solid var(--anno-color, var(--accent));
 }
+/* Why Claude made a change, just outside the change's own bar. */
+.anno-gutter-marker.reason {
+  width: 26px; height: 18px; margin: 11px 0 0 -8px; border-radius: 4px;
+  border: 1px solid var(--accent-line); background: var(--bg); box-shadow: none;
+  font-size: 10px; font-weight: 500; color: var(--accent);
+}
+.anno-gutter-marker.reason:hover, .anno-gutter-marker.reason.anno-emphasis { background: var(--accent-tint); border-color: var(--accent); }
 
 /* Rail number chip mirrors the marker. */
 .note-chip {
@@ -1684,6 +1691,20 @@ body.rail-resizing #rail { transition: none; }
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   border-left: 2px solid var(--anno-color, var(--faint)); padding-left: 8px;
 }
+/* Why Claude made a change: the text it changed, the reason, and what the user
+   said that led to it. */
+.note-card.reason { position: relative; padding-block: 11px; }
+.note-card.reason + .note-card.reason { border-top: 1px solid var(--border); border-radius: 0; }
+.note-card.reason .note-head { align-items: baseline; }
+.note-card.reason .note-text { -webkit-line-clamp: unset; }
+.note-card.reason .note-actions { position: absolute; top: 7px; right: 4px; padding: 3px; border-radius: 4px; background: var(--surface); }
+.note-changed {
+  flex: 1; min-width: 0; font-size: 12px; line-height: 16px; color: var(--muted);
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+}
+.note-prompt { border-left: 2px solid var(--accent-line); padding-left: 8px; font-size: 12px; line-height: 17px; color: var(--muted); }
+.note-prompt-label { display: block; font: 500 11px/15px var(--font-ui); color: var(--accent); }
+.note-prompt-text { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 /* Reply thread under the note: Claude's resolution notes and questions, the
    user's answers, and the inline box for typing one. */
 .note-card.kind-decision { border: 1px solid var(--accent-line); background: var(--accent-tint); margin-bottom: 6px; }
