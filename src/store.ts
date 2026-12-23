@@ -85,7 +85,11 @@ export function setReviewedBaseline(s: State, id: string, content: string): Stat
 }
 
 export function markRemoved(s: State, absPath: string): State {
-  return { ...s, docs: s.docs.map((d) => d.absPath === absPath ? { ...d, existsOnDisk: false } : d) };
+  return { ...s, docs: s.docs.map((d) => d.absPath === absPath ? { ...d, existsOnDisk: false, unreadable: false } : d) };
+}
+
+export function setUnreadable(s: State, id: string, unreadable: boolean): State {
+  return mapDoc(s, id, (d) => (d.unreadable === unreadable ? d : { ...d, unreadable }));
 }
 
 export function applyDiskChange(s: State, id: string, diskContent: string): State {

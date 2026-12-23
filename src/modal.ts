@@ -141,6 +141,25 @@ export function confirmUnsaved(fileName: string): Promise<UnsavedChoice> {
   });
 }
 
+// Saving over a file whose current contents Glance can't read, so can't show.
+// Cancel is the default; Escape and the backdrop cancel.
+export function confirmReplaceUnreadable(fileName: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const done = (replace: boolean) => { m.close(); resolve(replace); };
+    const m = openModal({ title: `Replace ${fileName}?`, onEscape: () => done(false), decision: true });
+    const msg = document.createElement("p");
+    msg.textContent = "This file changed on disk, and Glance can't read what's there now. Saving replaces it with the text in this tab.";
+    m.body.appendChild(msg);
+
+    const replace = button("Replace");
+    const cancel = button("Cancel", true);
+    replace.onclick = () => done(true);
+    cancel.onclick = () => done(false);
+    m.footer.append(replace, cancel);
+    cancel.focus();
+  });
+}
+
 // Native window.prompt() is a no-op in the macOS WKWebview Tauri uses, so we
 // roll our own text-input modal. Resolves with the trimmed text, or null if
 // cancelled / left empty.

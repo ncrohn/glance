@@ -3,7 +3,7 @@ import {
   State, emptyState, openDoc, closeDoc, setActive, getActive,
   toggleViewMode, updateEditorContent, markSaved, applyDiskChange, markRemoved,
   setDocAnnotations, setDocResolutions, setDocActivity, clearDocActivity,
-  markReviewed, setReviewedBaseline, canRevealActive, setDiskContent,
+  markReviewed, setReviewedBaseline, canRevealActive, setDiskContent, setUnreadable,
 } from "./store";
 import { isDirty, basename, changedLines, deletedBefore, hasUnreviewedChanges, toLf, withEol, type Doc } from "./document";
 import { parseFrontmatter } from "./frontmatter";
@@ -61,7 +61,7 @@ import { openPaths, pushRecent } from "./session";
 import { needsSetup } from "./integration";
 import { shouldShowCommentHint } from "./hint";
 import type { ClientInfo, CopyKind, IntegrationAction } from "./ipc";
-import { confirmUnsaved } from "./modal";
+import { confirmReplaceUnreadable, confirmUnsaved } from "./modal";
 import { clampIndex, collectText, findMatches, rangesFor, stepIndex, type Match } from "./find";
 import { mountFindBar, type FindBar } from "./find-bar";
 import { onMenuFind, type FindAction } from "./ipc";
@@ -1322,9 +1322,28 @@ const inFlightWrites = new Map<string, string[]>();
 interface PendingReload { latest: string; live: boolean }
 const pendingReloads = new Map<string, PendingReload>();
 
+// Docs with a "Replace?" prompt open, so a repeated save doesn't stack another.
+const confirmingReplace = new Set<string>();
+
+// Before saving over a file Glance can't read: ask, since the save would destroy
+// contents nobody has seen here. False when the user cancels.
+async function clearToReplace(id: string): Promise<boolean> {
+  const doc = state.docs.find((d) => d.id === id);
+  if (!doc?.unreadable || pendingReloads.has(id)) return true;
+  if (confirmingReplace.has(id)) return false;
+  confirmingReplace.add(id);
+  closeMermaidZoom(); // the zoom overlay sits above the modal layer
+  try {
+    return await confirmReplaceUnreadable(doc.fileName);
+  } finally {
+    confirmingReplace.delete(id);
+  }
+}
+
 // Write a doc to disk. On failure the doc stays dirty (markSaved never runs)
 // and the error is surfaced. Resolves true once the text is on disk.
 async function saveDoc(id: string): Promise<boolean> {
+  if (!(await clearToReplace(id))) return false;
   const doc = state.docs.find((d) => d.id === id);
   if (!doc) return false;
   if (pendingReloads.has(id)) {
@@ -1335,9 +1354,13 @@ async function saveDoc(id: string): Promise<boolean> {
   const writes = inFlightWrites.get(doc.absPath) ?? [];
   writes.push(written);
   inFlightWrites.set(doc.absPath, writes);
+  // Cleared before the write, not after: a file-error arriving meanwhile may be
+  // about contents that replaced ours, and has to survive this save.
+  state = setUnreadable(state, id, false);
   try {
     await writeFile(doc.absPath, written);
   } catch (err) {
+    if (doc.unreadable) state = setUnreadable(state, id, true);
     showNotice(`Couldn't save ${doc.fileName}: ${err}`, false);
     return false;
   } finally {
@@ -1399,6 +1422,7 @@ function isKnownContent(doc: Doc, contents: string): boolean {
 async function handleDiskChange(path: string, contents: string): Promise<void> {
   const doc = state.docs.find((d) => d.absPath === path);
   if (!doc) return;
+  state = setUnreadable(state, doc.id, false);
   const open = pendingReloads.get(doc.id);
   if (open) { open.latest = contents; return; }
   if (isKnownContent(doc, contents)) return;
@@ -2017,6 +2041,7 @@ export async function start(): Promise<void> {
   await onFileError(({ path, message }) => {
     const doc = state.docs.find((d) => d.absPath === path);
     if (!doc) return;
+    state = setUnreadable(state, doc.id, true);
     showToast(`${doc.fileName} changed on disk but can't be read: ${message}. The tab shows the last version Glance could read.`, { ms: ERROR_TOAST_MS });
   });
   await onShowIntegrationPicker((action) => { void openIntegrationPicker(action); });

@@ -1,7 +1,7 @@
 import { describe, it, expect } from "vitest";
 import {
   emptyState, openDoc, closeDoc, setActive, updateEditorContent,
-  toggleViewMode, markSaved, applyDiskChange, markRemoved, getActive, canRevealActive,
+  toggleViewMode, markSaved, applyDiskChange, markRemoved, setUnreadable, getActive, canRevealActive,
   markReviewed, setReviewedBaseline, setDocActivity, clearDocActivity, setDiskContent,
 } from "./store";
 import { isDirty } from "./document";
@@ -103,6 +103,19 @@ describe("store", () => {
     s = openDoc(s, "/b.md", "B");
     s = setActive(s, "/a.md");
     expect(s.activeId).toBe("/a.md");
+  });
+
+  it("setUnreadable marks one doc; losing the file clears it, taking in disk text doesn't", () => {
+    let s = openDoc(emptyState(), "/a.md", "A");
+    s = openDoc(s, "/b.md", "B");
+    expect(s.docs.map((d) => d.unreadable)).toEqual([false, false]);
+    s = setUnreadable(s, "/a.md", true);
+    expect(s.docs.map((d) => d.unreadable)).toEqual([true, false]);
+    expect(s.docs[0].existsOnDisk).toBe(true);
+    // The text may be from before the file became unreadable.
+    expect(applyDiskChange(s, "/a.md", "old").docs[0].unreadable).toBe(true);
+    expect(setUnreadable(s, "/a.md", false).docs[0].unreadable).toBe(false);
+    expect(markRemoved(s, "/a.md").docs[0].unreadable).toBe(false);
   });
 
   it("markRemoved sets existsOnDisk=false on the matching doc, leaves others untouched", () => {
