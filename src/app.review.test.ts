@@ -32,6 +32,7 @@ const on = (name: string) => async (cb: Handler) => { env.handlers.set(name, cb)
 const storeOp = async () => { if (env.storeError) throw env.storeError; };
 
 vi.mock("./ipc", () => ({
+  readRecovery: async () => null, writeRecovery: async () => {}, clearRecovery: async () => {}, listRecoveries: async () => [],
   appVersion: async () => "0.0.0-test",
   openExternal: async () => {}, openFileExternal: async () => {},
   localFileUrl: (p: string) => p, resolveWikilink: async () => null,

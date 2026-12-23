@@ -2,6 +2,7 @@
 // Drives the real app.ts start() against a fake Tauri backend (./ipc mocked).
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { Annotation } from "./annotations";
+import type { Recovery } from "./recovery";
 
 type Handler = (payload: any) => any;
 const env = {
@@ -26,6 +27,10 @@ const env = {
   version: "0.0.0-test",
   unsaved: new Map<string, boolean>(),
   released: [] as string[],
+  copies: new Map<string, Recovery>(),
+  resolved: [] as string[],
+  unreadable: new Set<string>(),
+  finder: false,
   wake: "unowned" as string,
   wakeAsked: [] as string[],
   plans: new Map<string, string>(),
@@ -54,6 +59,10 @@ function resetEnv(): void {
   env.latestRelease = null;
   env.unsaved = new Map();
   env.released = [];
+  env.copies = new Map();
+  env.resolved = [];
+  env.unreadable = new Set();
+  env.finder = false;
   env.wake = "unowned";
   env.wakeAsked = [];
   env.plans = new Map();
@@ -69,10 +78,16 @@ const on = (name: string) => async (cb: Handler) => { env.handlers.set(name, cb)
 const storeOp = async () => { if (env.storeError) throw env.storeError; };
 
 vi.mock("./ipc", () => ({
+  readRecovery: async (p: string) => env.copies.get(p) ?? null,
+  writeRecovery: async (p: string, text: string, base: string) => {
+    env.copies.set(p, { docPath: p, text, base, savedAt: "2026-12-22T10:00:00Z" });
+  },
+  clearRecovery: async (p: string) => { env.copies.delete(p); },
+  listRecoveries: async () => [...env.copies.keys()],
   appVersion: async () => env.version,
   openExternal: async () => {}, openFileExternal: async () => {},
   localFileUrl: (p: string) => p, resolveWikilink: async () => null,
-  setShowInFinderEnabled: async () => {}, setDocUnsaved: async (p: string, u: boolean) => { env.unsaved.set(p, u); }, planReview: async (p: string) => { await env.holdPlanReview; return env.plans.get(p) ?? null; },
+  setShowInFinderEnabled: async (on: boolean) => { env.finder = on; }, setDocUnsaved: async (p: string, u: boolean) => { env.unsaved.set(p, u); }, planReview: async (p: string) => { await env.holdPlanReview; return env.plans.get(p) ?? null; },
   decidePlan: async (p: string, token: string, decision: string) => {
     if (env.answerFails) throw "Claude is no longer waiting on this plan.";
     env.answers.push([p, token, decision, env.fs.get(p)!]);
@@ -80,6 +95,7 @@ vi.mock("./ipc", () => ({
   }, releaseDocOwner: async (p: string) => { env.released.push(p); }, wakeStatus: async (p: string) => { env.wakeAsked.push(p); return env.wake; }, revealInFinder: async () => {},
   readFile: async (p: string) => {
     await env.readGates.get(p);
+    if (env.unreadable.has(p)) throw new Error("stream did not contain valid UTF-8");
     if (!env.fs.has(p)) throw new Error("No such file or directory (os error 2)");
     return env.fs.get(p)!;
   },
@@ -88,7 +104,8 @@ vi.mock("./ipc", () => ({
     env.fs.set(p, c);
     env.writes.push([p, c]);
   },
-  watchFile: async (p: string) => { env.watched.push(p); },
+  // Like the FSEvents backend, which refuses a path that doesn't exist.
+  watchFile: async (p: string) => { if (!env.fs.has(p)) throw new Error("No path was found."); env.watched.push(p); },
   unwatchFile: async (p: string) => { env.unwatched.push(p); },
   onOpenFile: on("open-file"), onFileChanged: on("file-changed"), onFileRemoved: on("file-removed"),
   onFileError: on("file-error"),
@@ -107,7 +124,7 @@ vi.mock("./ipc", () => ({
       return c.id === id ? { ...c, replies: [...(c.replies ?? []), { author: "user", text, createdAt: "t" }] } : a;
     }) as never);
   },
-  resolveAnchors: async () => [],
+  resolveAnchors: async (text: string) => { env.resolved.push(text); return []; },
   ensureAnnotationStore: async (p: string) => { await env.storeGate; return "/store" + p; },
   watchAnnotations: async (s: string) => { env.watched.push(s); }, onAnnotationsChanged: on("annotations-changed"),
   onShowIntegrationPicker: on("x1"), listIntegrationTargets: async () => [], runIntegration: async () => [],
@@ -124,6 +141,19 @@ vi.mock("./ipc", () => ({
   quitApp: async () => { env.calls.push("quit"); },
   readReviewed: async () => null, writeReviewed: async () => {},
 }));
+// An earlier test's app is still alive and may have a copy waiting to be
+// written; keep it out of this test's store.
+vi.mock("./recovery", async (original) => {
+  const real = await original<typeof import("./recovery")>();
+  const createRecoveryKeeper: typeof real.createRecoveryKeeper = (store, opts) => {
+    const mine = env.copies;
+    return real.createRecoveryKeeper({
+      write: async (...args) => { if (env.copies === mine) await store.write(...args); },
+      clear: async (...args) => { if (env.copies === mine) await store.clear(...args); },
+    }, opts);
+  };
+  return { ...real, createRecoveryKeeper };
+});
 vi.mock("./mermaid", () => ({ renderMermaidBlocks: async () => {} }));
 
 const flush = async () => { for (let i = 0; i < 30; i++) await new Promise((r) => setTimeout(r, 0)); };
@@ -576,6 +606,318 @@ describe("unsaved edits on close and quit", () => {
     await click("Save");
     expect(env.calls).toEqual([]);
     expect(modalText()).toContain("disk full");
+  });
+});
+
+describe("recovery copies of unsaved edits", () => {
+  const pause = () => new Promise((r) => setTimeout(r, 450));
+  const copy = (path: string, text: string, base: string): Recovery =>
+    ({ docPath: path, text, base, savedAt: "2026-12-22T10:00:00Z" });
+
+  async function bootWithTyped() {
+    env.fs.set("/a.md", "a\n");
+    env.launch = ["/a.md"];
+    await boot();
+    await type("typed ");
+    await pause();
+    await flush();
+  }
+
+  it("typing leaves a copy, a killed app offers it at next launch, and Restore brings it back dirty", async () => {
+    await bootWithTyped();
+    expect(env.copies.get("/a.md")).toMatchObject({ text: "typed a\n", base: "a\n" });
+    env.launch = [];
+    await boot(); // no quit ran
+    expect(modalText()).toContain("Restore unsaved changes to a.md?");
+    expect(env.copies.has("/a.md")).toBe(true);
+    await click("Restore");
+    expect(isDirtyTab("/a.md")).toBe(true);
+    expect(await editorText()).toBe("typed a\n");
+    expect(env.fs.get("/a.md")).toBe("a\n");
+    expect(env.copies.has("/a.md")).toBe(true);
+    await emit("menu-save");
+    expect(env.fs.get("/a.md")).toBe("typed a\n");
+    expect(env.copies.size).toBe(0);
+  });
+
+  it("Save and Don't Save delete the copy, on close and on quit", async () => {
+    await bootWithTyped();
+    await emit("menu-save");
+    expect(env.copies.size).toBe(0);
+    await type("more ");
+    await pause();
+    expect(env.copies.size).toBe(1);
+    await emit("quit-requested");
+    await click("Cancel");
+    expect(env.copies.size).toBe(1);
+    await emit("quit-requested");
+    await click("Don't Save");
+    expect(env.calls).toEqual(["quit"]);
+    expect(env.copies.size).toBe(0);
+
+    await bootWithTyped();
+    await emit("close-active-tab");
+    await click("Don't Save");
+    expect(env.copies.size).toBe(0);
+  });
+
+  it("a file changed since the copy asks which to keep, and touches neither before the answer", async () => {
+    env.fs.set("/a.md", "outside\n");
+    env.fs.set("/b.md", "outside\n");
+    env.copies.set("/a.md", copy("/a.md", "mine\n", "old\n"));
+    env.copies.set("/b.md", copy("/b.md", "mine\n", "old\n"));
+    env.launch = ["/a.md", "/b.md"];
+    await boot();
+    expect(modalText()).toContain("changed on disk since");
+    expect(env.copies.size).toBe(2);
+    expect(env.writes).toEqual([]);
+    await click("Use disk version");
+    expect(env.copies.has("/a.md")).toBe(false);
+    expect(isDirtyTab("/a.md")).toBe(false);
+    await click("Restore mine");
+    expect(isDirtyTab("/b.md")).toBe(true);
+    expect(env.fs.get("/b.md")).toBe("outside\n");
+    expect(modalCount()).toBe(0);
+  });
+
+  it("a change on disk while the offer is open turns it into a conflict", async () => {
+    env.fs.set("/a.md", "a\n");
+    env.copies.set("/a.md", copy("/a.md", "mine\n", "a\n"));
+    env.launch = ["/a.md"];
+    await boot();
+    await diskChange("/a.md", "outside\n");
+    await click("Restore");
+    expect(modalText()).toContain("changed on disk since");
+    expect(env.copies.has("/a.md")).toBe(true);
+    await click("Restore mine");
+    expect(await editorText()).toBe("mine\n");
+  });
+
+  it("quitting or Cmd+W with the offer unanswered keeps the copy", async () => {
+    env.fs.set("/a.md", "a\n");
+    env.copies.set("/a.md", copy("/a.md", "mine\n", "a\n"));
+    env.launch = ["/a.md"];
+    await boot();
+    await emit("close-active-tab");
+    expect(tabs()).toEqual(["/a.md"]);
+    await emit("quit-requested");
+    expect(env.calls).toEqual(["quit"]);
+    expect(env.copies.has("/a.md")).toBe(true);
+  });
+
+  it("a deleted file's text comes back, and Save recreates the file", async () => {
+    env.copies.set("/gone.md", copy("/gone.md", "mine\n", "old\n"));
+    await boot();
+    expect(modalText()).toContain("no longer on disk");
+    await click("Restore");
+    env.watched = [];
+    await emit("menu-save");
+    expect(env.fs.get("/gone.md")).toBe("mine\n");
+    expect(env.watched).toEqual(["/gone.md"]);
+    expect(env.copies.size).toBe(0);
+  });
+
+  it("Don't Restore on a deleted file closes its tab and deletes the copy", async () => {
+    env.copies.set("/gone.md", copy("/gone.md", "mine\n", "old\n"));
+    await boot();
+    await click("Don't Restore");
+    expect(tabs()).toEqual([]);
+    expect(env.copies.size).toBe(0);
+    expect(env.fs.has("/gone.md")).toBe(false);
+  });
+
+  it("a doc restored while a quit waits is asked about too", async () => {
+    env.fs.set("/a.md", "a\n");
+    env.fs.set("/c.md", "c\n");
+    env.copies.set("/a.md", copy("/a.md", "A mine\n", "a\n"));
+    env.copies.set("/c.md", copy("/c.md", "C mine\n", "c\n"));
+    env.launch = ["/a.md", "/c.md"];
+    await boot();
+    await click("Restore");
+    await emit("quit-requested");
+    await click("Restore");
+    expect(modalText()).toContain("Save changes to a.md?");
+    await click("Don't Save");
+    expect(modalText()).toContain("Save changes to c.md?");
+    expect(env.calls).toEqual([]);
+    await click("Save");
+    expect(env.calls).toEqual(["quit"]);
+    expect(env.fs.get("/c.md")).toBe("C mine\n");
+    expect(env.fs.get("/a.md")).toBe("a\n");
+    expect(env.copies.size).toBe(0);
+  });
+
+  it("the offer names the folder, so same-named files can be told apart", async () => {
+    for (const p of ["/one/README.md", "/two/README.md"]) {
+      env.fs.set(p, "disk\n");
+      env.copies.set(p, copy(p, "mine\n", "disk\n"));
+    }
+    env.launch = ["/one/README.md", "/two/README.md"];
+    await boot();
+    expect(modalText()).toContain("in /one,");
+    await click("Don't Restore");
+    expect([...env.copies.keys()]).toEqual(["/two/README.md"]);
+    expect(modalText()).toContain("in /two,");
+  });
+
+  it("Save asks first when a restored doc's deleted file has come back", async () => {
+    env.copies.set("/gone.md", copy("/gone.md", "mine\n", "old\n"));
+    await boot();
+    await click("Restore");
+    env.fs.set("/gone.md", "came back\n");
+    await emit("menu-save");
+    expect(modalText()).toContain("changed on disk while you have unsaved edits");
+    expect(env.fs.get("/gone.md")).toBe("came back\n");
+    expect(env.watched).toContain("/gone.md");
+    expect(env.finder).toBe(false);
+    await click("Keep mine");
+    expect(env.finder).toBe(true);
+    expect(env.copies.has("/gone.md")).toBe(true);
+    await emit("menu-save");
+    expect(env.fs.get("/gone.md")).toBe("mine\n");
+  });
+
+  it("Save won't replace a file that came back unreadable", async () => {
+    env.copies.set("/gone.md", copy("/gone.md", "mine\n", "old\n"));
+    await boot();
+    await click("Restore");
+    env.unreadable.add("/gone.md");
+    await emit("menu-save");
+    expect(modalText()).toContain("Glance can't read it");
+    expect(env.writes).toEqual([]);
+    expect(isDirtyTab("/gone.md")).toBe(true);
+  });
+
+  it("comments are placed against the restored text", async () => {
+    env.fs.set("/a.md", "a\n");
+    env.annotations.set("/a.md", [annotation("n1")]);
+    env.copies.set("/a.md", copy("/a.md", "new line\n\na\n", "a\n"));
+    env.launch = ["/a.md"];
+    await boot();
+    await click("Restore");
+    expect(env.resolved[env.resolved.length - 1]).toBe("new line\n\na\n");
+  });
+
+  it("a copy whose file can't be read is mentioned at launch and kept", async () => {
+    env.unreadable.add("/a.md");
+    env.copies.set("/a.md", copy("/a.md", "mine\n", "a\n"));
+    await boot();
+    expect(modalText()).toContain("kept unsaved changes to a file it can't read now: /a.md");
+    expect(env.copies.has("/a.md")).toBe(true);
+  });
+
+  it("the unreadable-copy notice shows once per copy", async () => {
+    env.unreadable.add("/a.md");
+    env.copies.set("/a.md", copy("/a.md", "mine\n", "a\n"));
+    await boot();
+    await click("OK");
+    await boot();
+    expect(modalCount()).toBe(0);
+    env.copies.set("/a.md", { ...copy("/a.md", "newer\n", "a\n"), savedAt: "2026-12-23T10:00:00Z" });
+    await boot();
+    expect(modalText()).toContain("can't read now: /a.md");
+  });
+
+  it("launch problems share one notice, and the update check waits for it", async () => {
+    env.unreadable.add("/a.md");
+    env.copies.set("/a.md", copy("/a.md", "mine\n", "a\n"));
+    env.launch = ["/b.md"];
+    env.update = { version: "9.9.9", currentVersion: "0.0.0-test", download: async () => {}, install: async () => {}, close: async () => {} };
+    await boot();
+    expect(modalText()).toContain("Couldn't open /b.md");
+    expect(modalText()).toContain("can't read now: /a.md");
+    expect(toastText()).toBe("");
+    await click("OK");
+    expect(toastText()).toContain("9.9.9 is ready");
+  });
+
+  it("saving twice while the first save recreates the file writes both, with no prompt", async () => {
+    env.copies.set("/gone.md", copy("/gone.md", "mine\n", "old\n"));
+    await boot();
+    await click("Restore");
+    const g = gate();
+    env.writeGate = g.promise;
+    await emit("menu-save");
+    env.fs.set("/gone.md", "mine\n"); // on disk, but the write call hasn't returned
+    await type("more ");
+    await emit("menu-save");
+    expect(modalCount()).toBe(0);
+    g.release();
+    await flush();
+    expect(env.writes.map(([, text]) => text)).toEqual(["mine\n", "more mine\n"]);
+    expect(modalCount()).toBe(0);
+  });
+
+  describe("on a plan Claude is waiting on", () => {
+    const answer = async (label: string) => {
+      Array.from(document.querySelectorAll<HTMLElement>("#plan-bar button")).find((b) => b.textContent === label)!.click();
+      await flush();
+    };
+    // An app left holding a plan keeps polling and redraws over the next boot's
+    // page, so each test answers the plan before it boots again or ends.
+    async function bootWithTypedPlan(waiting = true) {
+      env.fs.set("/plan.md", "Use Redis.\n");
+      if (waiting) env.plans.set("/plan.md", "t1");
+      env.launch = ["/plan.md"];
+      await boot();
+      await type("EDITED ");
+      await pause();
+      await flush();
+      expect(env.copies.get("/plan.md")?.text).toBe("EDITED Use Redis.\n");
+      expect(modalCount()).toBe(0);
+    }
+
+    it.each([["Approve", "approve"], ["Send back", "send_back"], ["Answer in Claude", "release"]])(
+      "%s saves the edits and clears their copy, so nothing is offered later", async (label, decision) => {
+        await bootWithTypedPlan();
+        await answer(label);
+        expect(env.answers).toEqual([["/plan.md", "t1", decision, "EDITED Use Redis.\n"]]);
+        expect(env.copies.size).toBe(0);
+        expect(modalCount()).toBe(0);
+
+        env.fs.set("/plan.md", "Revised.\n");
+        env.plans.set("/plan.md", "t2");
+        await diskChange("/plan.md", "Revised.\n");
+        await emit("open-file", "/plan.md");
+        expect(modalCount()).toBe(0);
+        await answer("Answer in Claude");
+        expect(env.answers[env.answers.length - 1]).toEqual(["/plan.md", "t2", "release", "Revised.\n"]);
+
+        await pause();
+        await boot();
+        expect(modalCount()).toBe(0);
+      });
+
+    it.each([["Save", "EDITED Use Redis.\n"], ["Don't Save", "Use Redis.\n"]])(
+      "closing the tab with %s hands the plan back and clears the copy", async (choice, onDisk) => {
+        await bootWithTypedPlan();
+        await emit("close-active-tab");
+        await click(choice);
+        expect(env.answers).toEqual([["/plan.md", "t1", "release", onDisk]]);
+        expect(env.copies.size).toBe(0);
+        await emit("open-file", "/plan.md");
+        expect(modalCount()).toBe(0);
+      });
+
+    it("edits restored after a crash go to Claude with the answer", async () => {
+      await bootWithTypedPlan(false);
+      env.plans.set("/plan.md", "t1");
+      await boot(); // no quit ran
+      expect(modalText()).toContain("Restore unsaved changes to plan.md?");
+      await click("Restore");
+      await answer("Approve");
+      expect(env.answers).toEqual([["/plan.md", "t1", "approve", "EDITED Use Redis.\n"]]);
+      expect(env.copies.size).toBe(0);
+    });
+  });
+
+  it("a copy that matches the file is dropped without asking", async () => {
+    env.fs.set("/a.md", "same\n");
+    env.copies.set("/a.md", copy("/a.md", "same\n", "old\n"));
+    env.launch = ["/a.md"];
+    await boot();
+    expect(modalCount()).toBe(0);
+    expect(env.copies.size).toBe(0);
   });
 });
 

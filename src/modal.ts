@@ -141,6 +141,34 @@ export function confirmUnsaved(fileName: string): Promise<UnsavedChoice> {
   });
 }
 
+// Unsaved edits were left behind by an exit that skipped the unsaved prompt.
+// `folder` tells same-named files apart: the tab behind may be another doc.
+// `when` says when they were made, already formatted. No Escape: a dismissed
+// prompt would leave a copy the next edit overwrites.
+export function confirmRecovery(
+  fileName: string, folder: string, plan: "restore" | "conflict" | "missing", when: string,
+): Promise<"restore" | "discard"> {
+  return new Promise((resolve) => {
+    const m = openModal({ title: `Restore unsaved changes to ${fileName}?` });
+    const msg = document.createElement("p");
+    const lead = `Glance closed before your changes to this file in ${folder}, from ${when}, were saved`;
+    msg.textContent = {
+      restore: `${lead}. If you don't restore them, they'll be deleted.`,
+      conflict: `${lead}, and the file has changed on disk since. Restoring yours leaves the file as it is until you save. Using the disk version deletes yours.`,
+      missing: `${lead}, and the file is no longer on disk. Restore them, then save to create the file again. If you don't, they'll be deleted.`,
+    }[plan];
+    m.body.appendChild(msg);
+
+    const done = (r: "restore" | "discard") => { m.close(); resolve(r); };
+    const discard = button(plan === "conflict" ? "Use disk version" : "Don't Restore");
+    const restore = button(plan === "conflict" ? "Restore mine" : "Restore", true);
+    discard.onclick = () => done("discard");
+    restore.onclick = () => done("restore");
+    m.footer.append(discard, restore);
+    restore.focus();
+  });
+}
+
 // Native window.prompt() is a no-op in the macOS WKWebview Tauri uses, so we
 // roll our own text-input modal. Resolves with the trimmed text, or null if
 // cancelled / left empty.
@@ -169,19 +197,24 @@ export function promptText(label: string, placeholder = ""): Promise<string | nu
   });
 }
 
-export function showNotice(message: string, ok = true): void {
+/** Resolves once the notice is closed, by the user or by a modal replacing it. */
+export function showNotice(message: string, ok = true): Promise<void> {
+  let closed!: () => void;
+  const done = new Promise<void>((resolve) => { closed = resolve; });
+  const close = () => { m.close(); closed(); };
   const m = openModal({
     title: ok ? "Done" : "Something went wrong",
     tone: ok ? "default" : "error",
-    onEscape: () => m.close(),
+    onEscape: close,
   });
   const msg = document.createElement("p");
   msg.textContent = message;
   m.body.appendChild(msg);
   const okBtn = button("OK", true);
-  okBtn.onclick = m.close;
+  okBtn.onclick = close;
   m.footer.appendChild(okBtn);
   okBtn.focus();
+  return done;
 }
 
 // Setup/removal runs several steps; show each as its own row (status glyph +

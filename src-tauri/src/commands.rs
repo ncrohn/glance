@@ -16,7 +16,7 @@ fn has_extension(p: &Path, allowed: &[&str]) -> bool {
 /// them to read keys or rewrite a shell profile. A symlink is judged by its
 /// target, and one whose target doesn't exist yet is refused, since writing
 /// through it would create that target.
-fn ensure_text_document(path: &str) -> Result<(), String> {
+pub(crate) fn ensure_text_document(path: &str) -> Result<(), String> {
     let given = Path::new(path);
     let refuse = || Err(format!("Glance only opens markdown and text files: {path}"));
     if !has_extension(given, TEXT_EXTENSIONS) {
@@ -40,12 +40,12 @@ fn ensure_text_document(path: &str) -> Result<(), String> {
 pub struct OpenDocs(Mutex<HashSet<String>>);
 
 impl OpenDocs {
-    fn add(&self, path: &str) {
+    pub(crate) fn add(&self, path: &str) {
         let key = crate::annotations::doc_key(path);
         self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
     }
 
-    fn contains(&self, path: &str) -> bool {
+    pub(crate) fn contains(&self, path: &str) -> bool {
         self.key(path).is_some()
     }
 
