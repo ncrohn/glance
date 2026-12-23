@@ -3,7 +3,7 @@ import {
   State, emptyState, openDoc, closeDoc, setActive, getActive,
   toggleViewMode, updateEditorContent, markSaved, applyDiskChange, markRemoved,
   setDocAnnotations, setDocResolutions, setDocActivity, clearDocActivity,
-  markReviewed, setReviewedBaseline, canRevealActive, setDiskContent, setUnreadable,
+  markReviewed, setReviewedBaseline, canRevealActive, setDiskContent, setUnreadable, restoreEdits,
 } from "./store";
 import { isDirty, basename, changedLines, deletedBefore, hasUnreviewedChanges, toLf, withEol, type Doc } from "./document";
 import { parseFrontmatter } from "./frontmatter";
@@ -26,6 +26,8 @@ import {
 } from "./annotations";
 import { captureSelection } from "./anchor-capture";
 import { resolveOpenTarget } from "./ipc";
+import { clearRecovery, listRecoveries, readRecovery, writeRecovery } from "./ipc";
+import { createRecoveryKeeper, launchNotice, planRecovery, type OpenFailure, type Recovery } from "./recovery";
 import { showCommentComposer } from "./composer";
 import { showToast } from "./toast";
 import { applyRailWidth, mountRailResizer, parseRailWidth } from "./rail-resize";
@@ -43,6 +45,8 @@ import { relayoutGutterMarkers } from "./annotation-ui";
 import { mountBlockEditor, mountEditor, type BlockEditorHandle, type EditorHandle } from "./editor";
 import { appendTarget, caretInSource, fenceBody, sliceLines, spliceLines, splicedCount, trimBlankTail } from "./block-edit";
 import { decideReload } from "./reload";
+import { decisionToast, planBarText, planTally, type PlanDecision } from "./plan-review";
+import { decidePlan, planReview } from "./ipc";
 import { parentDir, tabMenuEntries, tabsToClose, type TabMenuAction } from "./tab-menu";
 import { restoreTarget, lineAtOffset, offsetForLine, type LineBlock } from "./scroll-restore";
 import { isTabVisible, mergeReveal, revealDecision, revealScrollLeft, type PendingReveal, type StripView, type TabSpan } from "./tab-strip";
@@ -61,7 +65,7 @@ import { openPaths, pushRecent } from "./session";
 import { needsSetup } from "./integration";
 import { shouldShowCommentHint } from "./hint";
 import type { ClientInfo, CopyKind, IntegrationAction } from "./ipc";
-import { confirmReplaceUnreadable, confirmUnsaved } from "./modal";
+import { confirmRecovery, confirmReplaceUnreadable, confirmUnsaved } from "./modal";
 import { clampIndex, collectText, findMatches, rangesFor, stepIndex, type Match } from "./find";
 import { mountFindBar, type FindBar } from "./find-bar";
 import { onMenuFind, type FindAction } from "./ipc";
@@ -74,6 +78,7 @@ const LS_HINT = "glance.commentHintSeen";
 const LS_RAIL_W = "glance.railWidth";
 const LS_SEEN_VERSION = "glance.seenVersion";
 const LS_UPDATE_CHECKED = "glance.updateCheckedAt";
+const LS_UNREADABLE = "glance.unreadableCopies";
 
 // absPath → annotation store path, so closeTab can release the store's file
 // watcher (keyed by store path, not doc path) instead of leaking it until exit.
@@ -188,7 +193,8 @@ async function loadAnnotations(absPath: string): Promise<void> {
   render();
   const doc = state.docs.find((d) => d.absPath === absPath);
   if (!doc) return;
-  const act = diffActivity(prev, next);
+  // The approval message already says what became of the plan's decisions.
+  const act = diffActivity(prev, next.filter((a) => !(a.status === "resolved" && closedCards.delete(a.id))));
   const ids = [...act.resolved, ...act.replied];
   if (ids.length === 0) return;
   if (doc.id === state.activeId) {
@@ -220,11 +226,140 @@ function checkWake(absPath: string): void {
   }, () => {});
 }
 
+// absPath → token of the Claude session holding that plan until the user answers.
+const planReviews = new Map<string, string>();
+// token → the plan's text when its review began, to tell whether it was edited.
+const planText = new Map<string, string>();
+const PLAN_POLL_MS = 1000;
+let planPoll: ReturnType<typeof setTimeout> | null = null;
+// Plans with an answer on its way, so a second click can't send another.
+const answering = new Set<string>();
+// Tokens already answered. The hook takes a moment to pick an answer up, and
+// until it does the plan still reads as waiting.
+const answered = new Set<string>();
+// Decision cards on a plan that is being approved. The hook resolves them when it
+// picks the approval up; an option clicked before then would never reach Claude.
+const closedCards = new Set<string>();
+// absPath → comment changes still being written, which an answer has to wait for.
+const savingComments = new Map<string, Set<Promise<boolean>>>();
+
+// Whether a session is waiting on this doc. Asked on every open, including one
+// that lands on a tab already here: a revised plan comes back under its old path.
+async function checkPlan(absPath: string): Promise<void> {
+  const asked = await planReview(absPath).catch(() => null);
+  const token = asked && !answered.has(asked) ? asked : null;
+  if (!state.docs.some((d) => d.absPath === absPath)) {
+    // The tab closed while this was asking. Asking told Claude the plan is on
+    // screen, so hand it back.
+    if (token && !answering.has(absPath)) {
+      answered.add(token);
+      void decidePlan(absPath, token, "release").catch(() => {});
+    }
+    return;
+  }
+  const had = planReviews.get(absPath);
+  if (token) planReviews.set(absPath, token);
+  else planReviews.delete(absPath);
+  if (had !== (token ?? undefined)) render();
+  if (had && !token && !answering.has(absPath)) showToast(`Claude stopped waiting on ${basename(absPath)}.`);
+  schedulePlanPoll();
+}
+
+// The session can stop waiting on its own (Esc, a time limit), and nothing
+// announces it, so ask while any plan is waiting.
+function schedulePlanPoll(): void {
+  if (planPoll || !planReviews.size) return;
+  planPoll = setTimeout(() => {
+    void Promise.all([...planReviews.keys()].map(checkPlan)).finally(() => {
+      planPoll = null;
+      schedulePlanPoll();
+    });
+  }, PLAN_POLL_MS);
+}
+
+// `save` is off when the tab is closing: the user has already chosen there
+// whether to keep unsaved edits.
+async function answerPlan(absPath: string, decision: PlanDecision, save = true): Promise<void> {
+  const token = planReviews.get(absPath);
+  let doc = state.docs.find((d) => d.absPath === absPath);
+  if (!token || !doc || answering.has(absPath)) return;
+  let tally = planTally(doc.annotations);
+  if (decision === "send_back" && !tally.toSend && !isDirty(doc) && toLf(doc.diskContent) === planText.get(token)) {
+    showToast("Comment on the plan or edit it first, so Claude knows what to change.");
+    return;
+  }
+  answering.add(absPath);
+  const closing = decision === "approve" ? doc.annotations.filter((a) => a.kind === "decision" && a.status === "open").map((a) => a.id) : [];
+  for (const id of closing) closedCards.add(id);
+  render();
+  let sent = false;
+  try {
+    const saving = savingComments.get(absPath);
+    if (decision !== "release" && saving?.size) {
+      if (!(await Promise.all(saving)).every(Boolean)) return;
+      doc = state.docs.find((d) => d.absPath === absPath) ?? doc;
+      tally = planTally(doc.annotations);
+    }
+    // Claude reads the plan from disk, so the user's edits have to be there.
+    if (save && isDirty(doc) && !(await saveDoc(doc.id))) return;
+    await decidePlan(absPath, token, decision);
+    sent = true;
+    answered.add(token);
+    planReviews.delete(absPath);
+    planText.delete(token);
+    showToast(decisionToast(decision, tally));
+  } catch (err) {
+    showToast(`Your answer didn't reach Claude. ${err}`, { ms: ERROR_TOAST_MS });
+  } finally {
+    answering.delete(absPath);
+    if (!sent) for (const id of closing) closedCards.delete(id);
+    render();
+  }
+}
+
+function renderPlanBar(): void {
+  document.getElementById("plan-bar")?.remove();
+  const doc = getActive(state);
+  const token = doc && planReviews.get(doc.absPath);
+  document.body.classList.toggle("plan-waiting", !!token);
+  if (!doc || !token) return;
+  if (!planText.has(token)) planText.set(token, toLf(doc.diskContent));
+  const tally = planTally(doc.annotations);
+  // Picking options alone doesn't call for a revision: Claude follows the
+  // picks when it starts. Written comments usually do.
+  const wantsRevision = tally.toSend > tally.answers;
+  const bar = el("div", "plan-bar");
+  bar.id = "plan-bar";
+  bar.setAttribute("role", "region");
+  bar.setAttribute("aria-label", "Plan review");
+  const text = el("span", "plan-bar-text", planBarText(tally));
+  text.setAttribute("role", "status");
+  bar.appendChild(text);
+  const button = (label: string, title: string, decision: PlanDecision, cls = "") => {
+    const b = el("button", `plan-btn ${cls}`.trim(), label);
+    b.title = title;
+    b.disabled = answering.has(doc.absPath);
+    b.onclick = () => void answerPlan(doc.absPath, decision);
+    bar.appendChild(b);
+  };
+  button("Answer in Claude", "Save your edits and use Claude's own approval prompt. Comments stay in Glance", "release", "quiet");
+  button("Send back", "Send your comments and edits, and ask Claude to revise the plan", "send_back", wantsRevision ? "primary" : "");
+  button("Approve", "Save your edits and let Claude start", "approve", wantsRevision ? "" : "primary");
+  document.getElementById("workspace")?.after(bar);
+}
+
+// A plan's own decisions only reach Claude while a session waits on the plan.
+function unpickable(doc: Doc): Set<string> {
+  const ids = new Set(closedCards);
+  if (!planReviews.has(doc.absPath)) for (const a of doc.annotations) if (a.source === "plan") ids.add(a.id);
+  return ids;
+}
+
 // Land an optimistic comment change: on success reconcile with the merged
 // on-disk truth; on failure put back the list from before the change and say
 // why. Resolves true when the store accepted the write.
 function persistComments(absPath: string, before: Annotation[], write: Promise<unknown>): Promise<boolean> {
-  return write.then(
+  const saved = write.then(
     () => loadAnnotations(absPath).then(() => true),
     (err) => {
       state = setDocAnnotations(state, absPath, before);
@@ -233,6 +368,10 @@ function persistComments(absPath: string, before: Annotation[], write: Promise<u
       return false;
     },
   );
+  const saving = savingComments.get(absPath) ?? new Set();
+  savingComments.set(absPath, saving.add(saved));
+  void saved.finally(() => saving.delete(saved));
+  return saved;
 }
 
 // absPath → the newest resolve started for it, so a slower resolve for older
@@ -408,6 +547,7 @@ function renderRailFor(): void {
     },
   }, {
     pref: railPref,
+    closedCards: unpickable(doc),
     resolvedOpen,
     onTogglePref: () => {
       railPref = railPref === "collapsed" ? "open" : "collapsed";
@@ -1053,7 +1193,20 @@ function syncShowInFinderMenu(): void {
 // keeps its marker while it has unsaved edits.
 const unsavedSent = new Map<string, boolean>();
 
+// Copies of unsaved text under ~/.glance/recovery, for a Dock quit, logout or
+// crash, none of which run the unsaved prompt.
+let recoveryFailed = false;
+const recovery = createRecoveryKeeper({ write: writeRecovery, clear: clearRecovery }, {
+  onError: (path, err) => {
+    console.warn("recovery copy failed for", path, err);
+    if (recoveryFailed) return;
+    recoveryFailed = true;
+    showToast(`Couldn't update the recovery copy of ${basename(path)}. Save to keep your changes safe.`, { ms: ERROR_TOAST_MS });
+  },
+});
+
 function syncUnsavedMarkers(): void {
+  recovery.sync(state.docs);
   const open = new Set<string>();
   for (const doc of state.docs) {
     open.add(doc.absPath);
@@ -1079,6 +1232,7 @@ export function render(): void {
   if (content && lastRenderedId) scrollPositions.set(lastRenderedId, content.scrollTop);
   renderTabBar();
   renderActions();
+  renderPlanBar();
   renderContent();
   renderRailFor();
   const active = getActive(state);
@@ -1285,7 +1439,7 @@ async function settleUnsaved(id: string): Promise<boolean> {
 const closing = new Set<string>();
 
 async function closeTab(id: string): Promise<void> {
-  if (closing.has(id)) return;
+  if (closing.has(id) || recovery.isHeld(id)) return;
   closing.add(id);
   try {
     if (!(await settleUnsaved(id))) return;
@@ -1302,6 +1456,9 @@ async function closeTab(id: string): Promise<void> {
     const storePath = annotationStorePaths.get(doc.absPath);
     if (storePath) { void unwatchFile(storePath); annotationStorePaths.delete(doc.absPath); }
     annotationsLoaded.delete(doc.absPath);
+    // Closing the plan would leave Claude waiting on something out of sight.
+    if (planReviews.has(doc.absPath)) void answerPlan(doc.absPath, "release", false);
+    planReviews.delete(doc.absPath);
     notListening.delete(doc.absPath);
     latestResolve.delete(doc.absPath);
     resolvedText.delete(doc.absPath);
@@ -1333,13 +1490,53 @@ const replacing = new Map<string, { saved: Promise<boolean>; prompt: AbortContro
 // write fails. A disk event that settles the question meanwhile removes the id.
 const liftedUnreadable = new Set<string>();
 
+// A recovered doc whose file was gone couldn't be watched until the file exists
+// again; for any other doc the watch is already there and this does nothing.
+function watchRecreated(absPath: string): void {
+  void watchFile(absPath).catch((err) => console.warn("watchFile failed for", absPath, err));
+}
+
+// Before saving a doc whose file was gone: with no watch, only a read can tell
+// that the file is back. False when it is and holds something else; that goes
+// through the usual "changed on disk" prompt instead of being overwritten.
+async function clearToRecreate(id: string): Promise<boolean> {
+  const doc = state.docs.find((d) => d.id === id);
+  if (!doc || doc.existsOnDisk || pendingReloads.has(id)) return true;
+  let found: string;
+  try {
+    found = await readFile(doc.absPath);
+  } catch (err) {
+    if (isNotFound(err)) return true;
+    showNotice(`Couldn't save ${doc.fileName}: a file is there again, but Glance can't read it. ${err}`, false);
+    return false;
+  }
+  // The text already known, the editor's own, or a save still being written:
+  // nothing of anyone else's to lose.
+  const now = state.docs.find((d) => d.id === id);
+  if (!now || found === now.diskContent || found === now.editorContent) return true;
+  if (inFlightWrites.get(doc.absPath)?.includes(found)) return true;
+  watchRecreated(doc.absPath);
+  void handleDiskChange(doc.absPath, found);
+  return false;
+}
+
 // Save a doc, asking first when that would destroy contents Glance can't read
 // and so nobody has seen here. Resolves true once the text is on disk.
-function saveDoc(id: string): Promise<boolean> {
+async function saveDoc(id: string): Promise<boolean> {
+  if (replacing.has(id)) return askToReplace(id);
+  // Before the unreadable check: this reads the file, and the watcher can report
+  // it unreadable meanwhile.
+  if (!(await clearToRecreate(id))) return false;
+  const doc = state.docs.find((d) => d.id === id);
+  if (!doc || recovery.isHeld(id)) return false;
+  return doc.unreadable && !pendingReloads.has(id) ? askToReplace(id) : writeDoc(id);
+}
+
+function askToReplace(id: string): Promise<boolean> {
   const open = replacing.get(id);
   if (open) return open.saved;
   const doc = state.docs.find((d) => d.id === id);
-  if (!doc?.unreadable || pendingReloads.has(id)) return writeDoc(id);
+  if (!doc) return Promise.resolve(false);
   closeMermaidZoom(); // the zoom overlay sits above the modal layer
   const prompt = new AbortController();
   const saved = confirmReplaceUnreadable(doc.fileName, prompt.signal).then((replace) => {
@@ -1354,7 +1551,7 @@ function saveDoc(id: string): Promise<boolean> {
 // and the error is surfaced. Resolves true once the text is on disk.
 async function writeDoc(id: string): Promise<boolean> {
   const doc = state.docs.find((d) => d.id === id);
-  if (!doc) return false;
+  if (!doc || recovery.isHeld(id)) return false;
   if (pendingReloads.has(id)) {
     showToast(`${doc.fileName} changed on disk. Choose Keep mine or Load disk before saving.`);
     return false;
@@ -1378,6 +1575,7 @@ async function writeDoc(id: string): Promise<boolean> {
     writes.splice(writes.indexOf(written), 1);
     if (!writes.length) inFlightWrites.delete(doc.absPath);
   }
+  if (!doc.existsOnDisk) watchRecreated(doc.absPath);
   state = markSaved(state, id, written);
   const saved = state.docs.find((d) => d.id === id);
   if (saved) void writeReviewed(saved.absPath, saved.reviewedContent);
@@ -1404,7 +1602,12 @@ async function requestQuit(): Promise<void> {
   quitting = true;
   try {
     if (!(await settleAllUnsaved())) return;
-    await quitApp().catch((err) => showNotice(`Couldn't quit: ${err}`, false));
+    await recovery.stop();
+    await quitApp().catch((err) => {
+      recovery.resume();
+      recovery.sync(state.docs);
+      showNotice(`Couldn't quit: ${err}`, false);
+    });
   } finally {
     quitting = false;
   }
@@ -1413,11 +1616,16 @@ async function requestQuit(): Promise<void> {
 // Walk every tab with unsaved edits through Save / Don't Save / Cancel. False
 // when one was cancelled.
 async function settleAllUnsaved(): Promise<boolean> {
-  for (const doc of state.docs.filter(isDirty)) {
+  // Look again after each answer: a recovery offer restored meanwhile makes
+  // another doc dirty. A Don't Save doc stays dirty, so remember its text.
+  const asked = new Map<string, string>();
+  for (;;) {
+    const doc = state.docs.find((d) => isDirty(d) && asked.get(d.id) !== d.editorContent);
+    if (!doc) return true;
     if (state.activeId !== doc.id) { state = setActive(state, doc.id); render(); }
+    asked.set(doc.id, doc.editorContent);
     if (!(await settleUnsaved(doc.id))) return false;
   }
-  return true;
 }
 
 // A change event whose text we already account for: what we last saw on disk,
@@ -1464,6 +1672,7 @@ async function handleDiskChange(path: string, contents: string): Promise<void> {
     state = setDiskContent(state, doc.id, latest);
     renderTabBar();
     renderActions();
+    syncShowInFinderMenu(); // the file may have been gone until now
     syncUnsavedMarkers();
   }
 }
@@ -1480,16 +1689,64 @@ function forgetRecent(path: string): void {
   localStorage.setItem(LS_RECENT, JSON.stringify(loadRecent().filter((p) => p !== path)));
 }
 
+// Offer back the text a skipped unsaved prompt left behind. The file can change
+// while the prompt is open; then the question is asked again as it now stands.
+async function offerRecovery(id: string, copy: Recovery): Promise<void> {
+  const saved = new Date(copy.savedAt);
+  const when = isNaN(saved.getTime())
+    ? "last time"
+    : saved.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  for (;;) {
+    const asked = state.docs.find((d) => d.id === id);
+    if (!asked) return;
+    const plan = planRecovery(copy, asked.existsOnDisk ? asked.diskContent : null);
+    let choice: "restore" | "discard" = "discard";
+    if (plan !== "none") {
+      closeMermaidZoom(); // the zoom overlay sits above the modal layer
+      choice = await confirmRecovery(asked.fileName, dirLabel(asked.absPath), plan, when);
+      const now = state.docs.find((d) => d.id === id);
+      if (now && (now.diskContent !== asked.diskContent || now.existsOnDisk !== asked.existsOnDisk)) continue;
+    }
+    recovery.release(id);
+    if (choice === "restore") state = restoreEdits(state, id, copy.text);
+    else if (plan === "missing") { await closeTab(id); return; }
+    render();
+    void catchUpResolutions(id).then((fresh) => { if (fresh) redrawComments(id); });
+    return;
+  }
+}
+
 // `byHand`: the user opened it from inside Glance (Recent, a link), so no Claude
 // session owns it any more. Switching to a doc that's already in a tab isn't an
 // open and keeps its owner. Rust handles argv, Finder and File menu opens.
 export async function openPath(requested: string, opts: { byHand?: boolean } = {}): Promise<void> {
   const absPath = await canonical(requested);
   const already = state.docs.find((d) => d.absPath === absPath);
-  if (already) { state = setActive(state, already.id); render(); return; }
-  const contents = await readFile(absPath);
+  if (already) { state = setActive(state, already.id); render(); void checkPlan(absPath); return; }
+  await recovery.settled(absPath); // a copy being cleared mustn't be offered
+  const copy = await readRecovery(absPath).catch((err) => {
+    console.warn("readRecovery failed for", absPath, err);
+    return null;
+  });
+  let contents: string;
+  let missing = false;
+  try {
+    contents = await readFile(absPath);
+  } catch (err) {
+    if (!copy || !isNotFound(err)) throw err;
+    contents = copy.base;
+    missing = true;
+  }
   if (opts.byHand) void releaseDocOwner(absPath).catch(() => {});
-  state = openDoc(state, absPath, contents);
+  if (copy && !state.docs.some((d) => d.absPath === absPath)) {
+    recovery.hold(absPath, copy);
+    state = openDoc(state, absPath, contents);
+    if (missing) state = markRemoved(state, absPath);
+    void offerRecovery(absPath, copy);
+  } else {
+    state = openDoc(state, absPath, contents);
+  }
+  void checkPlan(absPath);
   // The tab can be closed while any of the awaits below is pending. closeTab
   // can only release watchers that exist by then, so each step checks and
   // releases its own.
@@ -2107,6 +2364,8 @@ export async function start(): Promise<void> {
   let toRestore: unknown = [];
   try { toRestore = JSON.parse(localStorage.getItem(LS_OPEN) || "[]"); } catch { /* ignore */ }
   const launchPaths = await takeLaunchArgs();
+  const failed: OpenFailure[] = [];
+  const unreadable: OpenFailure[] = [];
   restoringSession = true;
   try {
     for (const p of Array.isArray(toRestore) ? toRestore : []) {
@@ -2114,17 +2373,42 @@ export async function start(): Promise<void> {
       // A file gone since last time drops out of the session and the recent list.
       try { await openPath(p); } catch (err) { if (isNotFound(err)) forgetRecent(p); }
     }
+    // Usually in the session already; a crash can lose the saved tab list.
+    for (const p of await listRecoveries().catch(() => [])) {
+      try { await openPath(p); } catch (err) { unreadable.push({ path: p, error: errorText(err) }); }
+    }
     // Launch files last, so the file just opened ends up as the active tab.
     for (const p of launchPaths) {
-      try { await openPath(p); } catch (err) { showNotice(`Couldn't open ${p}: ${err}`, false); }
+      try { await openPath(p); } catch (err) { failed.push({ path: p, error: errorText(err) }); }
     }
   } finally {
     restoringSession = false;
   }
   await refreshIntegration();
   render();
-  // The update toast would draw under the What's New modal, so wait for it.
-  void openWhatsNew(false).finally(() => checkForUpdates(false));
+  // The update toast would draw under a modal, so wait for both.
+  void openWhatsNew(false)
+    .finally(() => showLaunchProblems(failed, unreadable))
+    .finally(() => checkForUpdates(false));
+}
+
+// One notice for everything that wouldn't open at launch, since a second notice
+// replaces the first. A copy whose file can't be read is named once, not at
+// every launch; the copy itself stays.
+async function showLaunchProblems(failed: OpenFailure[], unreadable: OpenFailure[]): Promise<void> {
+  let seen: unknown = [];
+  try { seen = JSON.parse(localStorage.getItem(LS_UNREADABLE) || "[]"); } catch { /* ignore */ }
+  const keys: string[] = [];
+  const fresh: OpenFailure[] = [];
+  for (const f of unreadable) {
+    const copy = await readRecovery(f.path).catch(() => null);
+    const key = `${f.path}@${copy?.savedAt ?? ""}`;
+    keys.push(key);
+    if (!Array.isArray(seen) || !seen.includes(key)) fresh.push({ ...f, path: tildePath(f.path) });
+  }
+  const message = launchNotice(failed.map((f) => ({ ...f, path: tildePath(f.path) })), fresh);
+  if (message) await showNotice(message, false);
+  localStorage.setItem(LS_UNREADABLE, JSON.stringify(keys));
 }
 
 // Compare the running version with the latest GitHub release. The menu item
@@ -2228,9 +2512,12 @@ async function installUpdate(): Promise<boolean> {
       showNotice(`Glance ${p.handle.version} is installed and starts the next time you open Glance.`);
       return true;
     }
+    await recovery.stop();
     await relaunchApp();
     return true;
   } catch (err) {
+    recovery.resume();
+    recovery.sync(state.docs);
     progress?.close();
     showNotice(`Couldn't install the update. ${errorText(err)}`, false);
     return true;

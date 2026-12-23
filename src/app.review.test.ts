@@ -32,10 +32,11 @@ const on = (name: string) => async (cb: Handler) => { env.handlers.set(name, cb)
 const storeOp = async () => { if (env.storeError) throw env.storeError; };
 
 vi.mock("./ipc", () => ({
+  readRecovery: async () => null, writeRecovery: async () => {}, clearRecovery: async () => {}, listRecoveries: async () => [],
   appVersion: async () => "0.0.0-test",
   openExternal: async () => {}, openFileExternal: async () => {},
   localFileUrl: (p: string) => p, resolveWikilink: async () => null,
-  setShowInFinderEnabled: async () => {}, setDocUnsaved: async () => {}, wakeStatus: async () => "unowned", releaseDocOwner: async () => {}, revealInFinder: async () => {},
+  setShowInFinderEnabled: async () => {}, setDocUnsaved: async () => {}, wakeStatus: async () => "unowned", planReview: async () => null, decidePlan: async () => {}, releaseDocOwner: async () => {}, revealInFinder: async () => {},
   readFile: async (p: string) => {
     await env.readGates.get(p);
     if (!env.fs.has(p)) throw new Error("No such file or directory (os error 2)");

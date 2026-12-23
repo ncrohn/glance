@@ -76,6 +76,12 @@ export function setDiskContent(s: State, id: string, diskContent: string): State
   return mapDoc(s, id, (d) => ({ ...d, diskContent, existsOnDisk: true }));
 }
 
+// Put recovered unsaved text back in the editor. The doc is dirty again; what
+// disk holds is untouched until the user saves.
+export function restoreEdits(s: State, id: string, text: string): State {
+  return mapDoc(s, id, (d) => ({ ...d, editorContent: text, eol: detectEol(text) }));
+}
+
 export function markReviewed(s: State, id: string): State {
   return mapDoc(s, id, (d) => ({ ...d, reviewedContent: d.diskContent }));
 }

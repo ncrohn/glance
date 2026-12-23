@@ -102,6 +102,7 @@ function ensureOpen(cmd: string, p: string): void {
 const on = (name: string) => async (cb: Handler) => { env.handlers.set(name, cb); return () => {}; };
 
 vi.mock("./ipc", () => ({
+  readRecovery: async () => null, writeRecovery: async () => {}, clearRecovery: async () => {}, listRecoveries: async () => [],
   appVersion: async () => "0.0.0-test",
   openExternal: async () => {}, openFileExternal: async () => {},
   resolveOpenTarget: async (p: string) => ({ path: p, confirm: false }),
@@ -111,7 +112,7 @@ vi.mock("./ipc", () => ({
     if (env.canonicalizeFails) throw new Error("canonicalize_path unavailable");
     return cliCanonical(p);
   },
-  setShowInFinderEnabled: async () => {}, setDocUnsaved: async () => {}, wakeStatus: async () => "unowned", releaseDocOwner: async (p: string) => { env.released.push(p); }, revealInFinder: async () => {},
+  setShowInFinderEnabled: async () => {}, setDocUnsaved: async () => {}, wakeStatus: async () => "unowned", planReview: async () => null, decidePlan: async () => {}, releaseDocOwner: async (p: string) => { env.released.push(p); }, revealInFinder: async () => {},
   readFile: async (p: string) => {
     ensureText("read_file", p);
     if (!exists(p)) throw new Error("No such file or directory (os error 2)");

@@ -16,7 +16,7 @@ fn has_extension(p: &Path, allowed: &[&str]) -> bool {
 /// them to read keys or rewrite a shell profile. A symlink is judged by its
 /// target, and one whose target doesn't exist yet is refused, since writing
 /// through it would create that target.
-fn ensure_text_document(path: &str) -> Result<(), String> {
+pub(crate) fn ensure_text_document(path: &str) -> Result<(), String> {
     let given = Path::new(path);
     let refuse = || Err(format!("Glance only opens markdown and text files: {path}"));
     if !has_extension(given, TEXT_EXTENSIONS) {
@@ -40,12 +40,12 @@ fn ensure_text_document(path: &str) -> Result<(), String> {
 pub struct OpenDocs(Mutex<HashSet<String>>);
 
 impl OpenDocs {
-    fn add(&self, path: &str) {
+    pub(crate) fn add(&self, path: &str) {
         let key = crate::annotations::doc_key(path);
         self.0.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
     }
 
-    fn contains(&self, path: &str) -> bool {
+    pub(crate) fn contains(&self, path: &str) -> bool {
         self.key(path).is_some()
     }
 
@@ -146,6 +146,31 @@ pub fn set_doc_unsaved(path: String, unsaved: bool, docs: tauri::State<OpenDocs>
         return Err(format!("Glance can only mark documents it has open: {path}"));
     }
     crate::wake::set_unsaved(&path, unsaved)
+}
+
+/// The token of the Claude Code session waiting for an answer on this plan, or
+/// `None`. Asking is what tells the session its plan is on screen.
+#[tauri::command]
+pub fn plan_review(path: String, docs: tauri::State<OpenDocs>) -> Option<String> {
+    let base = crate::wake::glance_dir().filter(|_| docs.contains(&path))?;
+    let token = crate::plan::pending_in(&base, &path, crate::wake::pid_alive)?;
+    let _ = crate::plan::ack_in(&base, &path, &token);
+    Some(token)
+}
+
+/// Answer the session waiting on this plan under `token`.
+#[tauri::command]
+pub fn decide_plan(
+    path: String,
+    token: String,
+    decision: crate::plan::Decision,
+    docs: tauri::State<OpenDocs>,
+) -> Result<(), String> {
+    if !docs.contains(&path) {
+        return Err(format!("Glance can only answer for plans it has open: {path}"));
+    }
+    let base = crate::wake::glance_dir().ok_or("Could not determine $HOME")?;
+    crate::plan::decide_in(&base, &path, &token, decision, crate::wake::pid_alive)
 }
 
 /// The path the frontend keys tabs on: see `cli::canonical`.

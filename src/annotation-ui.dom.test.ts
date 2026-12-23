@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { annotationIdSelector, applyHighlights, assignMarkers, focusRailCard, linkAnnotationHovers, relayoutGutterMarkers } from "./annotation-ui";
+import { annotationIdSelector, applyHighlights, assignMarkers, focusRailCard, linkAnnotationHovers, relayoutGutterMarkers, renderRail } from "./annotation-ui";
 import type { Annotation } from "./annotations";
 
 const ids = ['a"b', "c\\d", "e]f", "line\nbreak", "plain"];
@@ -75,5 +75,64 @@ describe("relayoutGutterMarkers", () => {
 
     vi.restoreAllMocks();
     rendered.remove();
+  });
+});
+
+describe("decision and risk cards", () => {
+  const base: Annotation = {
+    id: "x", number: 1, quote: "q", prefix: "", suffix: "", lineHint: { start: 1, end: 1 },
+    note: "Which store?", status: "open", author: "claude", createdAt: "t",
+  };
+  const render = (list: Annotation[], closedCards?: Set<string>) => {
+    const host = document.createElement("div");
+    const onReply = vi.fn();
+    const noop = () => {};
+    renderRail(host, list, {}, new Map(), {
+      onScrollTo: noop, onResolve: noop, onReopen: noop, onEdit: noop, onReanchor: noop, onRemove: noop, onClearResolved: noop, onReply,
+    }, { pref: "open", resolvedOpen: true, onTogglePref: noop, onToggleResolved: noop, onRevealResolved: noop, closedCards });
+    return { host, onReply, options: Array.from(host.querySelectorAll<HTMLButtonElement>(".note-option")) };
+  };
+  const decision = { ...base, id: "d", kind: "decision" as const, options: ["Redis", "Postgres"] };
+
+  it("pins decisions, then risks, above the other comments", () => {
+    const { host } = render([base, { ...base, id: "r", kind: "risk" }, decision]);
+    expect(Array.from(host.querySelectorAll(".rail-head")).map((h) => h.textContent)).toEqual(["Decisions (1)", "Risks (1)", "Open (1)"]);
+    expect(Array.from(host.querySelectorAll<HTMLElement>(".note-card")).map((c) => c.dataset.annotationId)).toEqual(["d", "r", "x"]);
+  });
+
+  it("takes no pick on a card that is closed", () => {
+    for (const { options, onReply } of [render([decision], new Set(["d"])), render([{ ...decision, status: "resolved" }])]) {
+      options[1].click();
+      expect(options.map((o) => o.disabled)).toEqual([true, true]);
+      expect(onReply).not.toHaveBeenCalled();
+    }
+    expect(render([decision], new Set(["other"])).options[1].disabled).toBe(false);
+  });
+
+  it("answers with the option's text, and only when it isn't already picked", () => {
+    const marked = render([{ ...decision, note: "Sync **when**?", options: ["After `add`", "Hourly"] }]);
+    expect(marked.host.querySelector(".note-text")?.textContent).toBe("Sync when?");
+    expect(marked.options[0].textContent).toBe("After addRecommended");
+    marked.options[0].click();
+    expect(marked.onReply.mock.calls[0][1]).toBe("After `add`");
+
+    const first = render([decision]);
+    expect(first.options.map((o) => o.textContent)).toEqual(["RedisRecommended", "Postgres"]);
+    first.options[1].click();
+    expect(first.onReply).toHaveBeenCalledWith(decision, "Postgres");
+
+    const again = render([{ ...decision, replies: [{ author: "user", text: "Postgres", createdAt: "t" }] }]);
+    expect(again.options.map((o) => o.getAttribute("aria-pressed"))).toEqual(["false", "true"]);
+    expect(again.host.querySelector(".note-reply")).toBe(null);
+    again.options[1].click();
+    expect(again.onReply).not.toHaveBeenCalled();
+    again.options[0].click();
+    expect(again.onReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps a written answer in the thread and a resolved card's options off", () => {
+    const written = render([{ ...decision, replies: [{ author: "user", text: "neither", createdAt: "t" }] }]);
+    expect(written.host.querySelector(".note-reply-text")?.textContent).toBe("neither");
+    expect(render([{ ...decision, status: "resolved" }]).options.every((o) => o.disabled)).toBe(true);
   });
 });

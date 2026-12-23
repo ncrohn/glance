@@ -1,10 +1,13 @@
 pub mod anchor;
 pub mod annotations;
+pub mod plan;
+pub mod plan_cards;
 pub mod reviewed;
 pub mod wake;
 mod cli;
 mod cli_install;
 mod commands;
+mod recovery;
 mod setup;
 mod watcher;
 mod wikilink;
@@ -40,6 +43,9 @@ struct ShowInFinderItem(MenuItem<tauri::Wry>);
 /// Handle to Glance → Wake Claude on save and comment, so a click can set its
 /// check from what `~/.glance/settings.json` holds after the write.
 struct WakeClaudeItem(CheckMenuItem<tauri::Wry>);
+
+/// Handle to Glance → Review Claude's plans in Glance, kept in step the same way.
+struct PlanReviewItem(CheckMenuItem<tauri::Wry>);
 
 #[tauri::command]
 fn set_show_in_finder_enabled(
@@ -263,7 +269,19 @@ pub fn run() {
             record_owners(&argv, &paths);
             deliver_open_files(app, paths);
             if let Some(w) = app.get_webview_window("main") {
+                // Claude is stopped until the user answers, so a minimized or
+                // hidden window has to come back.
+                let plan_waiting = argv.iter().any(|a| a == cli::PLAN_REVIEW_FLAG);
+                if plan_waiting {
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                }
                 let _ = w.set_focus();
+                // macOS can leave Glance in the background despite set_focus.
+                // The Dock icon bounces until the user switches to it.
+                if plan_waiting {
+                    let _ = w.request_user_attention(Some(tauri::UserAttentionType::Critical));
+                }
             }
         }))
         .plugin(tauri_plugin_opener::init())
@@ -298,6 +316,8 @@ pub fn run() {
             commands::set_doc_unsaved,
             commands::release_doc_owner,
             commands::wake_status,
+            commands::plan_review,
+            commands::decide_plan,
             watcher::watch_file,
             watcher::unwatch_file,
             watcher::watch_annotations,
@@ -310,6 +330,10 @@ pub fn run() {
             annotations::ensure_annotation_store,
             reviewed::read_reviewed,
             reviewed::write_reviewed,
+            recovery::read_recovery,
+            recovery::write_recovery,
+            recovery::clear_recovery,
+            recovery::list_recoveries,
             setup::list_integration_targets,
             setup::run_integration,
             set_show_in_finder_enabled,
@@ -395,6 +419,17 @@ pub fn run() {
                         let _ = item.0.set_checked(wake::wake_enabled());
                     }
                 }
+                "plan_review" => {
+                    let _ = wake::set_plan_review_enabled(!wake::plan_review_enabled());
+                    if let Some(home) = std::env::var_os("HOME") {
+                        if let Err(e) = setup::sync_plan_hook(std::path::Path::new(&home), wake::plan_review_enabled()) {
+                            eprintln!("glance: plan review hook not updated: {e}");
+                        }
+                    }
+                    if let Some(item) = app.try_state::<PlanReviewItem>() {
+                        let _ = item.0.set_checked(wake::plan_review_enabled());
+                    }
+                }
                 "about_glance" => {
                     let _ = app.emit("show-about", ());
                 }
@@ -463,9 +498,19 @@ pub fn run() {
                 None::<&str>,
             )?;
             app.manage(WakeClaudeItem(wake_claude_item.clone()));
+            let plan_review_item = CheckMenuItem::with_id(
+                handle,
+                "plan_review",
+                "Review Claude's plans in Glance",
+                true,
+                wake::plan_review_enabled(),
+                None::<&str>,
+            )?;
+            app.manage(PlanReviewItem(plan_review_item.clone()));
             // Custom, not PredefinedMenuItem::quit: the predefined item sends
             // terminate: straight to NSApp, which nothing here can intercept,
-            // so unsaved edits would be dropped without a prompt.
+            // so it would skip the unsaved prompt. The Dock's Quit and logout do
+            // the same; `recovery.rs` is what keeps the text there.
             let quit_item = MenuItem::with_id(
                 handle,
                 "quit",
@@ -485,6 +530,7 @@ pub fn run() {
                     &install_cli_item,
                     &remove_cli_item,
                     &wake_claude_item,
+                    &plan_review_item,
                     &PredefinedMenuItem::separator(handle)?,
                     &PredefinedMenuItem::hide(handle, None)?,
                     &quit_item,
@@ -629,6 +675,9 @@ pub fn run() {
             // Only the process that owns the window gets here, so a marker left
             // by an earlier Glance that crashed is never trusted.
             wake::clear_unsaved();
+            if let Some(base) = wake::glance_dir() {
+                let _ = plan::set_app_pid_in(&base);
+            }
             let paths: Vec<String> = cli::md_paths_from_argv(&argv, &cwd).iter().map(|raw| cli::to_abs(raw, &cwd)).collect();
             record_owners(&argv, &paths);
             stored.extend(paths);
@@ -646,6 +695,9 @@ pub fn run() {
         // markers must not outlive the app.
         if matches!(event, tauri::RunEvent::Exit) {
             wake::clear_unsaved();
+            if let Some(base) = wake::glance_dir() {
+                plan::clear_app_pid_in(&base);
+            }
         }
         // macOS delivers files opened from Finder ("Open With", double-click)
         // as an Apple Event, not argv.
