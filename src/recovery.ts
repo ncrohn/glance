@@ -18,6 +18,26 @@ export function planRecovery(copy: Recovery, disk: string | null): RecoveryPlan 
   return copy.base === disk ? "restore" : "conflict";
 }
 
+export interface OpenFailure {
+  path: string;
+  error: string;
+}
+
+/** The one launch notice for files that wouldn't open. `kept` have a recovery
+ *  copy. Null when there's nothing to say. */
+export function launchNotice(failed: OpenFailure[], kept: OpenFailure[]): string | null {
+  const name = (f: OpenFailure) => `${f.path} (${f.error})`;
+  const parts = failed
+    .filter((f) => !kept.some((k) => k.path === f.path))
+    .map((f) => `Couldn't open ${f.path}: ${f.error}.`);
+  if (kept.length === 1) {
+    parts.push(`Glance kept unsaved changes to a file it can't read now: ${name(kept[0])}. It will offer them once the file opens again.`);
+  } else if (kept.length) {
+    parts.push(`Glance kept unsaved changes to files it can't read now: ${kept.map(name).join(", ")}. It will offer them once the files open again.`);
+  }
+  return parts.length ? parts.join(" ") : null;
+}
+
 export interface RecoveryStore {
   write(path: string, text: string, base: string): Promise<void>;
   clear(path: string): Promise<void>;

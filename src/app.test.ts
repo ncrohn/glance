@@ -30,6 +30,7 @@ const env = {
   copies: new Map<string, Recovery>(),
   resolved: [] as string[],
   unreadable: new Set<string>(),
+  finder: false,
   wake: "unowned" as string,
   wakeAsked: [] as string[],
 };
@@ -55,6 +56,7 @@ function resetEnv(): void {
   env.copies = new Map();
   env.resolved = [];
   env.unreadable = new Set();
+  env.finder = false;
   env.wake = "unowned";
   env.wakeAsked = [];
   env.version = "0.0.0-test";
@@ -73,7 +75,7 @@ vi.mock("./ipc", () => ({
   appVersion: async () => env.version,
   openExternal: async () => {}, openFileExternal: async () => {},
   localFileUrl: (p: string) => p, resolveWikilink: async () => null,
-  setShowInFinderEnabled: async () => {}, setDocUnsaved: async (p: string, u: boolean) => { env.unsaved.set(p, u); }, releaseDocOwner: async (p: string) => { env.released.push(p); }, wakeStatus: async (p: string) => { env.wakeAsked.push(p); return env.wake; }, revealInFinder: async () => {},
+  setShowInFinderEnabled: async (on: boolean) => { env.finder = on; }, setDocUnsaved: async (p: string, u: boolean) => { env.unsaved.set(p, u); }, releaseDocOwner: async (p: string) => { env.released.push(p); }, wakeStatus: async (p: string) => { env.wakeAsked.push(p); return env.wake; }, revealInFinder: async () => {},
   readFile: async (p: string) => {
     await env.readGates.get(p);
     if (env.unreadable.has(p)) throw new Error("stream did not contain valid UTF-8");
@@ -560,7 +562,9 @@ describe("recovery copies of unsaved edits", () => {
     expect(modalText()).toContain("changed on disk while you have unsaved edits");
     expect(env.fs.get("/gone.md")).toBe("came back\n");
     expect(env.watched).toContain("/gone.md");
+    expect(env.finder).toBe(false);
     await click("Keep mine");
+    expect(env.finder).toBe(true);
     expect(env.copies.has("/gone.md")).toBe(true);
     await emit("menu-save");
     expect(env.fs.get("/gone.md")).toBe("mine\n");
@@ -593,6 +597,48 @@ describe("recovery copies of unsaved edits", () => {
     await boot();
     expect(modalText()).toContain("kept unsaved changes to a file it can't read now: /a.md");
     expect(env.copies.has("/a.md")).toBe(true);
+  });
+
+  it("the unreadable-copy notice shows once per copy", async () => {
+    env.unreadable.add("/a.md");
+    env.copies.set("/a.md", copy("/a.md", "mine\n", "a\n"));
+    await boot();
+    await click("OK");
+    await boot();
+    expect(modalCount()).toBe(0);
+    env.copies.set("/a.md", { ...copy("/a.md", "newer\n", "a\n"), savedAt: "2026-12-23T10:00:00Z" });
+    await boot();
+    expect(modalText()).toContain("can't read now: /a.md");
+  });
+
+  it("launch problems share one notice, and the update check waits for it", async () => {
+    env.unreadable.add("/a.md");
+    env.copies.set("/a.md", copy("/a.md", "mine\n", "a\n"));
+    env.launch = ["/b.md"];
+    env.update = { version: "9.9.9", currentVersion: "0.0.0-test", download: async () => {}, install: async () => {}, close: async () => {} };
+    await boot();
+    expect(modalText()).toContain("Couldn't open /b.md");
+    expect(modalText()).toContain("can't read now: /a.md");
+    expect(toastText()).toBe("");
+    await click("OK");
+    expect(toastText()).toContain("9.9.9 is ready");
+  });
+
+  it("saving twice while the first save recreates the file writes both, with no prompt", async () => {
+    env.copies.set("/gone.md", copy("/gone.md", "mine\n", "old\n"));
+    await boot();
+    await click("Restore");
+    const g = gate();
+    env.writeGate = g.promise;
+    await emit("menu-save");
+    env.fs.set("/gone.md", "mine\n"); // on disk, but the write call hasn't returned
+    await type("more ");
+    await emit("menu-save");
+    expect(modalCount()).toBe(0);
+    g.release();
+    await flush();
+    expect(env.writes.map(([, text]) => text)).toEqual(["mine\n", "more mine\n"]);
+    expect(modalCount()).toBe(0);
   });
 
   it("a copy that matches the file is dropped without asking", async () => {

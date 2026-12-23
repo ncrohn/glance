@@ -197,19 +197,24 @@ export function promptText(label: string, placeholder = ""): Promise<string | nu
   });
 }
 
-export function showNotice(message: string, ok = true): void {
+/** Resolves once the notice is closed, by the user or by a modal replacing it. */
+export function showNotice(message: string, ok = true): Promise<void> {
+  let closed!: () => void;
+  const done = new Promise<void>((resolve) => { closed = resolve; });
+  const close = () => { m.close(); closed(); };
   const m = openModal({
     title: ok ? "Done" : "Something went wrong",
     tone: ok ? "default" : "error",
-    onEscape: () => m.close(),
+    onEscape: close,
   });
   const msg = document.createElement("p");
   msg.textContent = message;
   m.body.appendChild(msg);
   const okBtn = button("OK", true);
-  okBtn.onclick = m.close;
+  okBtn.onclick = close;
   m.footer.appendChild(okBtn);
   okBtn.focus();
+  return done;
 }
 
 // Setup/removal runs several steps; show each as its own row (status glyph +

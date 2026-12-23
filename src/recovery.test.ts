@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createRecoveryKeeper, planRecovery, type Recovery } from "./recovery";
+import { createRecoveryKeeper, launchNotice, planRecovery, type Recovery } from "./recovery";
 
 const copy = (text: string, base: string): Recovery => ({ docPath: "/a.md", text, base, savedAt: "" });
 const doc = (editorContent: string, diskContent = "disk", absPath = "/a.md") => ({ absPath, editorContent, diskContent });
@@ -10,6 +10,19 @@ describe("planRecovery", () => {
     expect(planRecovery(copy("mine", "old"), "new")).toBe("conflict");
     expect(planRecovery(copy("mine", "old"), "mine")).toBe("none");
     expect(planRecovery(copy("mine", "old"), null)).toBe("missing");
+  });
+});
+
+describe("launchNotice", () => {
+  const a = { path: "/a.md", error: "bad" };
+  const b = { path: "/b.md", error: "gone" };
+  it("covers failures and kept copies together, naming a file in both only once", () => {
+    expect(launchNotice([], [])).toBeNull();
+    const both = launchNotice([a, b], [a])!;
+    expect(both).toContain("Couldn't open /b.md: gone.");
+    expect(both).not.toContain("Couldn't open /a.md");
+    expect(both).toContain("a file it can't read now: /a.md (bad)");
+    expect(launchNotice([], [a, b])).toContain("files it can't read now: /a.md (bad), /b.md (gone). It will offer them once the files open again.");
   });
 });
 

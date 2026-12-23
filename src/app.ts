@@ -27,7 +27,7 @@ import {
 import { captureSelection } from "./anchor-capture";
 import { resolveOpenTarget } from "./ipc";
 import { clearRecovery, listRecoveries, readRecovery, writeRecovery } from "./ipc";
-import { createRecoveryKeeper, planRecovery, type Recovery } from "./recovery";
+import { createRecoveryKeeper, launchNotice, planRecovery, type OpenFailure, type Recovery } from "./recovery";
 import { showCommentComposer } from "./composer";
 import { showToast } from "./toast";
 import { applyRailWidth, mountRailResizer, parseRailWidth } from "./rail-resize";
@@ -76,6 +76,7 @@ const LS_HINT = "glance.commentHintSeen";
 const LS_RAIL_W = "glance.railWidth";
 const LS_SEEN_VERSION = "glance.seenVersion";
 const LS_UPDATE_CHECKED = "glance.updateCheckedAt";
+const LS_UNREADABLE = "glance.unreadableCopies";
 
 // absPath → annotation store path, so closeTab can release the store's file
 // watcher (keyed by store path, not doc path) instead of leaking it until exit.
@@ -1485,6 +1486,7 @@ async function handleDiskChange(path: string, contents: string): Promise<void> {
     state = setDiskContent(state, doc.id, latest);
     renderTabBar();
     renderActions();
+    syncShowInFinderMenu(); // the file may have been gone until now
     syncUnsavedMarkers();
   }
 }
@@ -2173,7 +2175,8 @@ export async function start(): Promise<void> {
   let toRestore: unknown = [];
   try { toRestore = JSON.parse(localStorage.getItem(LS_OPEN) || "[]"); } catch { /* ignore */ }
   const launchPaths = await takeLaunchArgs();
-  const unreadable: string[] = [];
+  const failed: OpenFailure[] = [];
+  const unreadable: OpenFailure[] = [];
   restoringSession = true;
   try {
     for (const p of Array.isArray(toRestore) ? toRestore : []) {
@@ -2183,24 +2186,40 @@ export async function start(): Promise<void> {
     }
     // Usually in the session already; a crash can lose the saved tab list.
     for (const p of await listRecoveries().catch(() => [])) {
-      try { await openPath(p); } catch (err) { unreadable.push(`${tildePath(p)} (${err})`); }
+      try { await openPath(p); } catch (err) { unreadable.push({ path: p, error: errorText(err) }); }
     }
     // Launch files last, so the file just opened ends up as the active tab.
     for (const p of launchPaths) {
-      try { await openPath(p); } catch (err) { showNotice(`Couldn't open ${p}: ${err}`, false); }
+      try { await openPath(p); } catch (err) { failed.push({ path: p, error: errorText(err) }); }
     }
   } finally {
     restoringSession = false;
   }
   await refreshIntegration();
   render();
-  // The update toast would draw under the What's New modal, so wait for it.
-  void openWhatsNew(false).finally(() => {
-    if (unreadable.length) {
-      showNotice(`Glance kept unsaved changes to a file it can't read now: ${unreadable.join(", ")}. It will offer them once the file opens again.`, false);
-    }
-    return checkForUpdates(false);
-  });
+  // The update toast would draw under a modal, so wait for both.
+  void openWhatsNew(false)
+    .finally(() => showLaunchProblems(failed, unreadable))
+    .finally(() => checkForUpdates(false));
+}
+
+// One notice for everything that wouldn't open at launch, since a second notice
+// replaces the first. A copy whose file can't be read is named once, not at
+// every launch; the copy itself stays.
+async function showLaunchProblems(failed: OpenFailure[], unreadable: OpenFailure[]): Promise<void> {
+  let seen: unknown = [];
+  try { seen = JSON.parse(localStorage.getItem(LS_UNREADABLE) || "[]"); } catch { /* ignore */ }
+  const keys: string[] = [];
+  const fresh: OpenFailure[] = [];
+  for (const f of unreadable) {
+    const copy = await readRecovery(f.path).catch(() => null);
+    const key = `${f.path}@${copy?.savedAt ?? ""}`;
+    keys.push(key);
+    if (!Array.isArray(seen) || !seen.includes(key)) fresh.push({ ...f, path: tildePath(f.path) });
+  }
+  const message = launchNotice(failed.map((f) => ({ ...f, path: tildePath(f.path) })), fresh);
+  if (message) await showNotice(message, false);
+  localStorage.setItem(LS_UNREADABLE, JSON.stringify(keys));
 }
 
 // Compare the running version with the latest GitHub release. The menu item
