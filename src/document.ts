@@ -11,6 +11,9 @@ export interface Doc {
   reviewedContent: string;
   viewMode: ViewMode;
   existsOnDisk: boolean;
+  // The file is there but was last seen holding something Glance can't read
+  // (not UTF-8, no permission), so diskContent isn't what a save would replace.
+  unreadable: boolean;
   annotations: import("./annotations").Annotation[];
   resolutions: Record<string, import("./annotations").Resolution>;
   // Ids Claude resolved or replied to while this doc was in a background tab;
@@ -55,6 +58,7 @@ export function createDoc(absPath: string, diskContent: string): Doc {
     reviewedContent: diskContent,
     viewMode: "rendered",
     existsOnDisk: true,
+    unreadable: false,
     annotations: [],
     resolutions: {},
     claudeActivity: [],

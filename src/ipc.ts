@@ -5,6 +5,7 @@ import { openUrl, openPath as openWithDefaultApp, revealItemInDir } from "@tauri
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Menu } from "@tauri-apps/api/menu";
 import type { Annotation, AnnotationPatch, AnnotationStore, Resolution } from "./annotations";
+import type { Recovery } from "./recovery";
 import { LATEST_RELEASE_URL } from "./update-check";
 import { check } from "@tauri-apps/plugin-updater";
 import { relaunch } from "@tauri-apps/plugin-process";
@@ -58,6 +59,22 @@ export function setShowInFinderEnabled(enabled: boolean): Promise<void> {
 // marker file per doc so a Claude session won't edit over the user's changes.
 export function setDocUnsaved(path: string, unsaved: boolean): Promise<void> {
   return invoke<void>("set_doc_unsaved", { path, unsaved });
+}
+
+// Recovery copies of unsaved edits (recovery.rs), for exits that skip Glance's
+// own unsaved prompt.
+export function readRecovery(path: string): Promise<Recovery | null> {
+  return invoke<Recovery | null>("read_recovery", { path });
+}
+export function writeRecovery(path: string, text: string, base: string): Promise<void> {
+  return invoke<void>("write_recovery", { path, text, base });
+}
+export function clearRecovery(path: string): Promise<void> {
+  return invoke<void>("clear_recovery", { path });
+}
+/** Paths of every doc that has a recovery copy. */
+export function listRecoveries(): Promise<string[]> {
+  return invoke<string[]>("list_recoveries");
 }
 
 // The user opened a doc by hand, so no Claude session owns it any more.
@@ -116,8 +133,12 @@ export function readFile(path: string): Promise<string> {
   return invoke<string>("read_file", { path });
 }
 
-export function writeFile(path: string, contents: string): Promise<void> {
-  return invoke<void>("write_file", { path, contents });
+/** "unreadable": nothing was written, because the file holds something Glance
+ * can't read. Ask, then pass `replaceUnreadable` to save over it. */
+export function writeFile(
+  path: string, contents: string, replaceUnreadable = false,
+): Promise<"saved" | "unreadable"> {
+  return invoke<"saved" | "unreadable">("write_file", { path, contents, replaceUnreadable });
 }
 
 export function watchFile(path: string): Promise<void> {

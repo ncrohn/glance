@@ -102,6 +102,7 @@ function ensureOpen(cmd: string, p: string): void {
 const on = (name: string) => async (cb: Handler) => { env.handlers.set(name, cb); return () => {}; };
 
 vi.mock("./ipc", () => ({
+  readRecovery: async () => null, writeRecovery: async () => {}, clearRecovery: async () => {}, listRecoveries: async () => [],
   appVersion: async () => "0.0.0-test",
   openExternal: async () => {}, openFileExternal: async () => {},
   resolveOpenTarget: async (p: string) => ({ path: p, confirm: false }),

@@ -34,6 +34,7 @@ const on = (name: string) => async (cb: Handler) => { env.handlers.set(name, cb)
 const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 
 vi.mock("./ipc", () => ({
+  readRecovery: async () => null, writeRecovery: async () => {}, clearRecovery: async () => {}, listRecoveries: async () => [],
   appVersion: async () => "0.0.0-test",
   openExternal: async () => {}, openFileExternal: async () => {},
   localFileUrl: (p: string) => p, resolveWikilink: async () => null,
