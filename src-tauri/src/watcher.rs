@@ -54,7 +54,7 @@ fn debounced(settle: Duration, max_wait: Duration, action: impl Fn() + Send + 's
 
 /// What a watched document looks like once its events settle.
 #[derive(Debug, PartialEq)]
-enum DiskState {
+pub(crate) enum DiskState {
     Text(String),
     /// Deleted, or moved, renamed or trashed away. FSEvents reports a move as
     /// a rename (Create/Modify(Name)), never a Remove, so absence is judged by
@@ -64,7 +64,7 @@ enum DiskState {
     Unreadable(String),
 }
 
-fn disk_state(path: &Path) -> DiskState {
+pub(crate) fn disk_state(path: &Path) -> DiskState {
     match std::fs::read(path) {
         Ok(bytes) => match String::from_utf8(bytes) {
             Ok(text) => DiskState::Text(text),

@@ -3,6 +3,8 @@ use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 
+use crate::watcher::{disk_state, DiskState};
+
 const TEXT_EXTENSIONS: &[&str] = &["md", "markdown", "mdown", "mkd", "mkdn", "mdx", "txt"];
 
 fn has_extension(p: &Path, allowed: &[&str]) -> bool {
@@ -62,15 +64,36 @@ fn read_document(docs: &OpenDocs, path: &str) -> Result<String, String> {
     Ok(text)
 }
 
-/// Save an open doc. `Ok(true)` when the text differs from what the file held.
-fn write_document(docs: &OpenDocs, path: &str, contents: &str) -> Result<bool, String> {
+#[derive(Debug, PartialEq)]
+enum Written {
+    /// The text differs from what the file held.
+    Changed,
+    /// ⌘S on an unchanged doc rewrites the same text; that isn't news for Claude.
+    Same,
+    /// Nothing was written: the file holds something Glance can't read, and the
+    /// user hasn't agreed to replace it.
+    Unreadable,
+}
+
+/// Save an open doc. The file is read here, at the moment of the save, because
+/// the watcher reports changes late and may not be running at all.
+fn write_document(
+    docs: &OpenDocs,
+    path: &str,
+    contents: &str,
+    replace_unreadable: bool,
+) -> Result<Written, String> {
     ensure_text_document(path)?;
     if !docs.contains(path) {
         return Err(format!("Glance can only save documents it has open: {path}"));
     }
-    let changed = differs_from_disk(path, contents);
+    let written = match disk_state(Path::new(path)) {
+        DiskState::Unreadable(_) if !replace_unreadable => return Ok(Written::Unreadable),
+        DiskState::Text(disk) if disk == contents => Written::Same,
+        _ => Written::Changed,
+    };
     write_atomic(Path::new(path), contents.as_bytes()).map_err(|e| e.to_string())?;
-    Ok(changed)
+    Ok(written)
 }
 
 pub fn ensure_watchable(docs: &OpenDocs, path: &str) -> Result<(), String> {
@@ -103,21 +126,26 @@ pub fn read_file(path: String, docs: tauri::State<OpenDocs>) -> Result<String, S
     read_document(&docs, &path)
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SaveOutcome {
+    Saved,
+    Unreadable,
+}
+
 #[tauri::command]
 pub fn write_file(
     path: String,
     contents: String,
+    replace_unreadable: bool,
     docs: tauri::State<OpenDocs>,
-) -> Result<(), String> {
-    if write_document(&docs, &path, &contents)? {
-        crate::wake::note_event(&path, crate::wake::EventKind::Save, None);
+) -> Result<SaveOutcome, String> {
+    match write_document(&docs, &path, &contents, replace_unreadable)? {
+        Written::Unreadable => return Ok(SaveOutcome::Unreadable),
+        Written::Changed => crate::wake::note_event(&path, crate::wake::EventKind::Save, None),
+        Written::Same => {}
     }
-    Ok(())
-}
-
-/// ⌘S on an unchanged doc rewrites the same text; that isn't news for Claude.
-fn differs_from_disk(path: &str, contents: &str) -> bool {
-    fs::read_to_string(path).map_or(true, |disk| disk != contents)
+    Ok(SaveOutcome::Saved)
 }
 
 /// The user opened an open doc by hand (Recent, a link): no session owns it.
@@ -368,15 +396,18 @@ pub fn resolve_open_target(path: String) -> Result<OpenTarget, String> {
 mod tests {
     #[test]
     fn an_unchanged_save_is_not_a_change() {
-        let dir = std::env::temp_dir().join(format!("glance-cmd-differs-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = scratch("differs");
         let doc = dir.join("a.md");
-        std::fs::write(&doc, "same\n").unwrap();
-        let doc = doc.to_string_lossy();
-        assert!(!super::differs_from_disk(&doc, "same\n"));
-        assert!(super::differs_from_disk(&doc, "new\n"));
-        assert!(super::differs_from_disk(&dir.join("missing.md").to_string_lossy(), ""));
-        let _ = std::fs::remove_dir_all(&dir);
+        fs::write(&doc, "same\n").unwrap();
+        let docs = opened(&doc);
+        let save = |text| write_document(&docs, s(&doc), text, false).unwrap();
+        assert_eq!(save("same\n"), Written::Same);
+        assert_eq!(save("new\n"), Written::Changed);
+        // Deleted while open: a save creates it again.
+        fs::remove_file(&doc).unwrap();
+        assert_eq!(save(""), Written::Changed);
+        assert_eq!(fs::read_to_string(&doc).unwrap(), "");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     use super::*;
@@ -485,7 +516,7 @@ mod tests {
         // Refused even when its spelling is in the open set.
         let docs = OpenDocs::default();
         docs.add(s(&link));
-        assert!(write_document(&docs, s(&link), "pwned").is_err());
+        assert!(write_document(&docs, s(&link), "pwned", false).is_err());
         assert_eq!(fs::read_to_string(&target).unwrap(), "x");
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -498,7 +529,7 @@ mod tests {
         symlink(&target, &link).unwrap();
         let docs = OpenDocs::default();
         docs.add(s(&link));
-        assert!(write_document(&docs, s(&link), "pwned").is_err());
+        assert!(write_document(&docs, s(&link), "pwned", false).is_err());
         assert!(!target.exists());
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -510,7 +541,7 @@ mod tests {
         let doc = dir.join("doc.md");
         fs::write(&doc, "old").unwrap();
         fs::set_permissions(&doc, fs::Permissions::from_mode(0o640)).unwrap();
-        write_document(&opened(&doc), s(&doc), "new text").unwrap();
+        write_document(&opened(&doc), s(&doc), "new text", false).unwrap();
         assert_eq!(fs::read_to_string(&doc).unwrap(), "new text");
         assert_eq!(fs::metadata(&doc).unwrap().permissions().mode() & 0o777, 0o640);
         // No temp file is left behind.
@@ -525,10 +556,46 @@ mod tests {
         let link = dir.join("link.md");
         fs::write(&target, "old").unwrap();
         symlink(&target, &link).unwrap();
-        write_document(&opened(&link), s(&link), "new").unwrap();
+        write_document(&opened(&link), s(&link), "new", false).unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
         assert_eq!(fs::read_to_string(&target).unwrap(), "new");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_leaves_a_file_it_cannot_read_alone_until_confirmed() {
+        let dir = scratch("unreadable");
+        let doc = dir.join("doc.md");
+        fs::write(&doc, "old").unwrap();
+        let docs = opened(&doc);
+        let theirs = [0xff, 0xfe, 0x00, 0x41];
+        fs::write(&doc, theirs).unwrap();
+        assert_eq!(write_document(&docs, s(&doc), "mine", false).unwrap(), Written::Unreadable);
+        assert_eq!(fs::read(&doc).unwrap(), theirs);
+        assert_eq!(write_document(&docs, s(&doc), "mine", true).unwrap(), Written::Changed);
+        assert_eq!(fs::read_to_string(&doc).unwrap(), "mine");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_save_asks_about_a_file_it_may_write_but_not_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("write-only");
+        let doc = dir.join("doc.md");
+        fs::write(&doc, "old").unwrap();
+        let docs = opened(&doc);
+        fs::set_permissions(&doc, fs::Permissions::from_mode(0o200)).unwrap();
+        assert_eq!(write_document(&docs, s(&doc), "mine", false).unwrap(), Written::Unreadable);
+        fs::set_permissions(&doc, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(fs::read_to_string(&doc).unwrap(), "old");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn save_outcomes_reach_the_page_as_the_words_ipc_ts_expects() {
+        let json = |o| serde_json::to_value(o).unwrap();
+        assert_eq!(json(SaveOutcome::Saved), "saved");
+        assert_eq!(json(SaveOutcome::Unreadable), "unreadable");
     }
 
     #[test]
@@ -538,7 +605,7 @@ mod tests {
         let doc = dir.join("doc.md");
         fs::write(&doc, "old").unwrap();
         fs::set_permissions(&doc, fs::Permissions::from_mode(0o444)).unwrap();
-        assert!(write_document(&opened(&doc), s(&doc), "new").is_err());
+        assert!(write_document(&opened(&doc), s(&doc), "new", false).is_err());
         assert_eq!(fs::read_to_string(&doc).unwrap(), "old");
         fs::set_permissions(&doc, fs::Permissions::from_mode(0o644)).unwrap();
         fs::remove_dir_all(&dir).unwrap();
@@ -553,7 +620,7 @@ mod tests {
         let docs = opened(&doc);
         // The folder refuses the temp file; the file itself is writable.
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
-        let res = write_document(&docs, s(&doc), "new");
+        let res = write_document(&docs, s(&doc), "new", false);
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         res.unwrap();
         assert_eq!(fs::read_to_string(&doc).unwrap(), "new");
@@ -572,7 +639,7 @@ mod tests {
             .status()
             .unwrap();
         assert!(set.success());
-        write_document(&opened(&doc), s(&doc), "new").unwrap();
+        write_document(&opened(&doc), s(&doc), "new", false).unwrap();
         let out = std::process::Command::new("xattr")
             .args(["-p", "com.glance.test"])
             .arg(&doc)
@@ -591,22 +658,22 @@ mod tests {
         fs::write(&doc, "old").unwrap();
         let docs = OpenDocs::default();
 
-        let err = write_document(&docs, s(&doc), "pwned").unwrap_err();
+        let err = write_document(&docs, s(&doc), "pwned", false).unwrap_err();
         assert_eq!(err, format!("Glance can only save documents it has open: {}", s(&doc)));
         assert_eq!(fs::read_to_string(&doc).unwrap(), "old");
-        assert!(write_document(&docs, s(&new), "pwned").is_err());
+        assert!(write_document(&docs, s(&new), "pwned", false).is_err());
         assert!(!new.exists());
         // A failed read doesn't open it either.
         assert!(read_document(&docs, s(&new)).is_err());
-        assert!(write_document(&docs, s(&new), "pwned").is_err());
+        assert!(write_document(&docs, s(&new), "pwned", false).is_err());
         assert!(!new.exists());
 
         assert_eq!(read_document(&docs, s(&doc)).unwrap(), "old");
-        write_document(&docs, s(&doc), "new").unwrap();
+        write_document(&docs, s(&doc), "new", false).unwrap();
         assert_eq!(fs::read_to_string(&doc).unwrap(), "new");
         // Deleted while open, a save puts it back.
         fs::remove_file(&doc).unwrap();
-        write_document(&docs, s(&doc), "again").unwrap();
+        write_document(&docs, s(&doc), "again", false).unwrap();
         assert_eq!(fs::read_to_string(&doc).unwrap(), "again");
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -619,10 +686,10 @@ mod tests {
         fs::write(&real, "old").unwrap();
         symlink(&real, &link).unwrap();
         let docs = opened(&real);
-        write_document(&docs, s(&link), "via link").unwrap();
+        write_document(&docs, s(&link), "via link", false).unwrap();
         assert_eq!(fs::read_to_string(&real).unwrap(), "via link");
         let dotted = dir.join(".").join("real.md");
-        write_document(&docs, s(&dotted), "dotted").unwrap();
+        write_document(&docs, s(&dotted), "dotted", false).unwrap();
         assert_eq!(fs::read_to_string(&real).unwrap(), "dotted");
         fs::remove_dir_all(&dir).unwrap();
     }
