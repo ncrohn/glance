@@ -521,10 +521,185 @@ fn run_guard() -> i32 {
     }
 }
 
+/// The user's half of a plan review: the comments still waiting on Claude, as
+/// text for Claude. A comment counts while it is open and the user spoke last;
+/// one Claude has answered is the user's to reply to. `None` when there are none.
+fn plan_comments(store: &AnnotationStore, text: &str) -> Option<(usize, String)> {
+    let mut open: Vec<&Annotation> = store
+        .annotations
+        .iter()
+        .filter(|a| a.status == "open" && a.replies.last().map_or(&a.author, |r| &r.author) == "user")
+        .collect();
+    if open.is_empty() {
+        return None;
+    }
+    open.sort_by_key(|a| a.number);
+    let lines: Vec<String> = open
+        .iter()
+        .map(|a| {
+            let at = match resolve_anchor(text, a).start_line {
+                Some(l) => format!("line {l}"),
+                None => "text since removed".to_string(),
+            };
+            let mut quote: String = a.quote.split_whitespace().collect::<Vec<_>>().join(" ");
+            if quote.chars().count() > PLAN_QUOTE_MAX {
+                quote = format!("{}…", quote.chars().take(PLAN_QUOTE_MAX).collect::<String>());
+            }
+            let who = if a.author == "claude" { " (yours)" } else { "" };
+            let mut out = format!("Comment {}{who} [id {}] ({at}, on \"{quote}\"): {}", a.number, a.id, a.note);
+            for r in &a.replies {
+                let who = if r.author == "claude" { "You" } else { "User" };
+                out.push_str(&format!("\n  {who}: {}", r.text));
+            }
+            out
+        })
+        .collect();
+    Some((lines.len(), lines.join("\n")))
+}
+
+const PLAN_QUOTE_MAX: usize = 120;
+
+/// What the hook prints for Claude Code: its `PreToolUse` decision, or `None`
+/// to leave the user with the normal approval prompt. `text` is the plan file
+/// after the user's edits; `tool_input.plan` is what Claude submitted.
+fn plan_output(
+    decision: glance_lib::plan::Decision,
+    tool_input: &Value,
+    path: &str,
+    text: &str,
+    store: &AnnotationStore,
+) -> Option<Value> {
+    use glance_lib::plan::Decision;
+    let comments = plan_comments(store, text);
+    let count = |n: usize| if n == 1 { "1 comment".to_string() } else { format!("{n} comments") };
+    let mut out = json!({ "hookEventName": "PreToolUse" });
+    match decision {
+        Decision::Release => return None,
+        Decision::Approve => {
+            out["permissionDecision"] = "allow".into();
+            // Claude Code skips its own prompt only when the input comes back.
+            // It reads the plan from the file again, so edits are picked up.
+            out["updatedInput"] = tool_input.clone();
+            if let Some((n, lines)) = comments {
+                out["additionalContext"] = format!(
+                    "The user approved the plan in Glance and left {} on it. Follow them as you carry out the plan, and call resolve_annotation(path: \"{path}\", id, note) on each once it is done.\n{lines}",
+                    count(n)
+                )
+                .into();
+            }
+        }
+        Decision::SendBack => {
+            let edited = tool_input.get("plan").and_then(Value::as_str).is_some_and(|p| p.trim() != text.trim());
+            let mut reason = match &comments {
+                Some((n, lines)) => format!("The user read the plan in Glance and sent it back with {}.\n{lines}", count(*n)),
+                None => "The user read the plan in Glance and sent it back.".to_string(),
+            };
+            if edited {
+                reason.push_str(&format!("\nThey also edited the plan file, so read {path} again before you change it, and keep their edits."));
+            }
+            reason.push_str("\nRevise the plan file, then submit the plan again.");
+            if comments.is_some() {
+                reason.push_str(&format!(
+                    " Before you do, call resolve_annotation(path: \"{path}\", id, note) for each comment you addressed. If one asks a question, answer it with reply_annotation instead and leave it open."
+                ));
+            }
+            out["permissionDecision"] = "deny".into();
+            out["permissionDecisionReason"] = reason.into();
+        }
+    }
+    Some(json!({ "hookSpecificOutput": out }))
+}
+
+/// 30 s inside the hook's 1,800 s `timeout`, so Glance gives the plan back
+/// itself rather than being cut off.
+const PLAN_LIMITS: glance_lib::plan::Limits = glance_lib::plan::Limits {
+    ack: std::time::Duration::from_secs(15),
+    total: std::time::Duration::from_secs(1770),
+    poll: std::time::Duration::from_millis(250),
+};
+
+/// Open `doc` in the running Glance: the app bundle this binary sits in, the
+/// way `mdview` does. No session is passed, so the plan has no owner and the
+/// comments on it don't also wake the session after the hook delivers them.
+fn show_plan(doc: &str) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let Some(bundle) = exe.ancestors().find(|p| p.extension().is_some_and(|e| e == "app")) else { return false };
+    std::process::Command::new("/usr/bin/open")
+        .arg("-n")
+        .arg("-a")
+        .arg(bundle)
+        .args(["--args", "--plan-review", doc])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// `glance-mcp --plan`: run by the `PreToolUse` hook for `ExitPlanMode`. Holds
+/// the plan while the user reviews it in Glance and prints their answer. Prints
+/// nothing, leaving Claude Code's own prompt, in every other case.
+fn run_plan() {
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    let Some(base) = glance_lib::wake::glance_dir().filter(|b| glance_lib::wake::plan_review_enabled_in(b)) else { return };
+    let Ok(event) = serde_json::from_str::<Value>(&input) else { return };
+    let tool_input = &event["tool_input"];
+    let Some(doc) = tool_input["planFilePath"].as_str().filter(|p| Path::new(p).is_file()) else { return };
+    // SAFETY: getppid has no preconditions.
+    let parent = unsafe { libc::getppid() };
+    let parented = move || unsafe { libc::getppid() } == parent;
+    let decision = glance_lib::plan::hold(&base, doc, &new_token(), || show_plan(doc), &pid_alive, &parented, &PLAN_LIMITS);
+    let Ok(text) = std::fs::read_to_string(doc) else { return };
+    let store = read_store_with_key(doc, &glance_lib::annotations::doc_key(doc)).unwrap_or_default();
+    if let Some(out) = plan_output(decision, tool_input, doc, &text, &store) {
+        println!("{out}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use glance_lib::annotations::{mutate_store, read_store};
+
+    #[test]
+    fn plan_answers_carry_the_comments_the_user_is_waiting_on() {
+        use glance_lib::plan::Decision;
+        let reply = |author: &str, text: &str| Reply { author: author.into(), text: text.into(), created_at: "t".into() };
+        let text = "# Plan\n\nUse Redis.\n\nShip it.\n";
+        let numbered = |id: &str, quote: &str, status: &str, n: u32| Annotation { number: n, ..ann(id, quote, status) };
+        let mut answered = numbered("b", "Ship it.", "open", 2);
+        answered.replies = vec![reply("claude", "Which day?")];
+        let mut back = numbered("c", "Ship it.", "open", 3);
+        back.replies = vec![reply("claude", "Which day?"), reply("user", "Friday")];
+        let store = AnnotationStore {
+            annotations: vec![back, numbered("a", "Use Redis.", "open", 1), answered, numbered("d", "Plan", "resolved", 4)],
+            ..Default::default()
+        };
+        let input = json!({ "plan": text, "planFilePath": "/p.md" });
+
+        let out = plan_output(Decision::SendBack, &input, "/p.md", text, &store).unwrap();
+        let out = &out["hookSpecificOutput"];
+        assert_eq!((&out["hookEventName"], &out["permissionDecision"]), (&json!("PreToolUse"), &json!("deny")));
+        let reason = out["permissionDecisionReason"].as_str().unwrap();
+        assert!(reason.contains("sent it back with 2 comments.\nComment 1 [id a] (line 3, on \"Use Redis.\"): note\nComment 3 [id c]"), "{reason}");
+        assert!(reason.contains("  You: Which day?\n  User: Friday"), "{reason}");
+        assert!(!reason.contains("[id b]") && !reason.contains("[id d]") && !reason.contains("edited the plan file"), "{reason}");
+
+        let edited = plan_output(Decision::SendBack, &input, "/p.md", "# Plan\n\nmine\n", &AnnotationStore::default()).unwrap();
+        let reason = edited["hookSpecificOutput"]["permissionDecisionReason"].as_str().unwrap();
+        assert!(reason.contains("read /p.md again") && !reason.contains("resolve_annotation"), "{reason}");
+
+        let out = plan_output(Decision::Approve, &input, "/p.md", text, &store).unwrap();
+        let out = &out["hookSpecificOutput"];
+        assert_eq!((&out["permissionDecision"], &out["updatedInput"]), (&json!("allow"), &input));
+        let context = out["additionalContext"].as_str().unwrap();
+        assert!(context.contains("Comment 1 [id a]") && context.contains("resolve_annotation(path: \"/p.md\""), "{context}");
+        let out = plan_output(Decision::Approve, &input, "/p.md", text, &AnnotationStore::default()).unwrap();
+        assert!(out["hookSpecificOutput"].get("additionalContext").is_none());
+
+        assert_eq!(plan_output(Decision::Release, &input, "/p.md", text, &store), None);
+    }
 
     fn ann(id: &str, quote: &str, status: &str) -> Annotation {
         Annotation {
@@ -2147,6 +2322,10 @@ fn main() {
     }
     if argv.get(1).map(String::as_str) == Some("--idle") {
         run_idle();
+        return;
+    }
+    if argv.get(1).map(String::as_str) == Some("--plan") {
+        run_plan();
         return;
     }
     if argv.get(1).map(String::as_str) == Some("--wait") {
