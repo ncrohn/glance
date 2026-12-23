@@ -1337,9 +1337,40 @@ const inFlightWrites = new Map<string, string[]>();
 interface PendingReload { latest: string; live: boolean }
 const pendingReloads = new Map<string, PendingReload>();
 
+// A recovered doc whose file was gone couldn't be watched until the file exists
+// again; for any other doc the watch is already there and this does nothing.
+function watchRecreated(absPath: string): void {
+  void watchFile(absPath).catch((err) => console.warn("watchFile failed for", absPath, err));
+}
+
+// Before saving a doc whose file was gone: with no watch, only a read can tell
+// that the file is back. False when it is and holds something else; that goes
+// through the usual "changed on disk" prompt instead of being overwritten.
+async function clearToRecreate(id: string): Promise<boolean> {
+  const doc = state.docs.find((d) => d.id === id);
+  if (!doc || doc.existsOnDisk || pendingReloads.has(id)) return true;
+  let found: string;
+  try {
+    found = await readFile(doc.absPath);
+  } catch (err) {
+    if (isNotFound(err)) return true;
+    showNotice(`Couldn't save ${doc.fileName}: a file is there again, but Glance can't read it. ${err}`, false);
+    return false;
+  }
+  // The text already known, the editor's own, or a save still being written:
+  // nothing of anyone else's to lose.
+  const now = state.docs.find((d) => d.id === id);
+  if (!now || found === now.diskContent || found === now.editorContent) return true;
+  if (inFlightWrites.get(doc.absPath)?.includes(found)) return true;
+  watchRecreated(doc.absPath);
+  void handleDiskChange(doc.absPath, found);
+  return false;
+}
+
 // Write a doc to disk. On failure the doc stays dirty (markSaved never runs)
 // and the error is surfaced. Resolves true once the text is on disk.
 async function saveDoc(id: string): Promise<boolean> {
+  if (!(await clearToRecreate(id))) return false;
   const doc = state.docs.find((d) => d.id === id);
   if (!doc || recovery.isHeld(id)) return false;
   if (pendingReloads.has(id)) {
@@ -1359,9 +1390,7 @@ async function saveDoc(id: string): Promise<boolean> {
     writes.splice(writes.indexOf(written), 1);
     if (!writes.length) inFlightWrites.delete(doc.absPath);
   }
-  // A recovered doc whose file was gone couldn't be watched until this save
-  // recreated it; for any other doc the watch already exists.
-  if (!doc.existsOnDisk) void watchFile(doc.absPath).catch((err) => console.warn("watchFile failed for", doc.absPath, err));
+  if (!doc.existsOnDisk) watchRecreated(doc.absPath);
   state = markSaved(state, id, written);
   const saved = state.docs.find((d) => d.id === id);
   if (saved) void writeReviewed(saved.absPath, saved.reviewedContent);
@@ -1402,11 +1431,16 @@ async function requestQuit(): Promise<void> {
 // Walk every tab with unsaved edits through Save / Don't Save / Cancel. False
 // when one was cancelled.
 async function settleAllUnsaved(): Promise<boolean> {
-  for (const doc of state.docs.filter(isDirty)) {
+  // Look again after each answer: a recovery offer restored meanwhile makes
+  // another doc dirty. A Don't Save doc stays dirty, so remember its text.
+  const asked = new Map<string, string>();
+  for (;;) {
+    const doc = state.docs.find((d) => isDirty(d) && asked.get(d.id) !== d.editorContent);
+    if (!doc) return true;
     if (state.activeId !== doc.id) { state = setActive(state, doc.id); render(); }
+    asked.set(doc.id, doc.editorContent);
     if (!(await settleUnsaved(doc.id))) return false;
   }
-  return true;
 }
 
 // A change event whose text we already account for: what we last saw on disk,
@@ -1481,7 +1515,7 @@ async function offerRecovery(id: string, copy: Recovery): Promise<void> {
     let choice: "restore" | "discard" = "discard";
     if (plan !== "none") {
       closeMermaidZoom(); // the zoom overlay sits above the modal layer
-      choice = await confirmRecovery(asked.fileName, plan, when);
+      choice = await confirmRecovery(asked.fileName, dirLabel(asked.absPath), plan, when);
       const now = state.docs.find((d) => d.id === id);
       if (now && (now.diskContent !== asked.diskContent || now.existsOnDisk !== asked.existsOnDisk)) continue;
     }
@@ -1489,6 +1523,7 @@ async function offerRecovery(id: string, copy: Recovery): Promise<void> {
     if (choice === "restore") state = restoreEdits(state, id, copy.text);
     else if (plan === "missing") { await closeTab(id); return; }
     render();
+    void catchUpResolutions(id).then((fresh) => { if (fresh) redrawComments(id); });
     return;
   }
 }
@@ -2138,6 +2173,7 @@ export async function start(): Promise<void> {
   let toRestore: unknown = [];
   try { toRestore = JSON.parse(localStorage.getItem(LS_OPEN) || "[]"); } catch { /* ignore */ }
   const launchPaths = await takeLaunchArgs();
+  const unreadable: string[] = [];
   restoringSession = true;
   try {
     for (const p of Array.isArray(toRestore) ? toRestore : []) {
@@ -2147,7 +2183,7 @@ export async function start(): Promise<void> {
     }
     // Usually in the session already; a crash can lose the saved tab list.
     for (const p of await listRecoveries().catch(() => [])) {
-      try { await openPath(p); } catch (err) { console.warn("couldn't reopen", p, err); }
+      try { await openPath(p); } catch (err) { unreadable.push(`${tildePath(p)} (${err})`); }
     }
     // Launch files last, so the file just opened ends up as the active tab.
     for (const p of launchPaths) {
@@ -2159,7 +2195,12 @@ export async function start(): Promise<void> {
   await refreshIntegration();
   render();
   // The update toast would draw under the What's New modal, so wait for it.
-  void openWhatsNew(false).finally(() => checkForUpdates(false));
+  void openWhatsNew(false).finally(() => {
+    if (unreadable.length) {
+      showNotice(`Glance kept unsaved changes to a file it can't read now: ${unreadable.join(", ")}. It will offer them once the file opens again.`, false);
+    }
+    return checkForUpdates(false);
+  });
 }
 
 // Compare the running version with the latest GitHub release. The menu item

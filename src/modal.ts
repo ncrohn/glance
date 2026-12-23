@@ -142,15 +142,16 @@ export function confirmUnsaved(fileName: string): Promise<UnsavedChoice> {
 }
 
 // Unsaved edits were left behind by an exit that skipped the unsaved prompt.
+// `folder` tells same-named files apart: the tab behind may be another doc.
 // `when` says when they were made, already formatted. No Escape: a dismissed
 // prompt would leave a copy the next edit overwrites.
 export function confirmRecovery(
-  fileName: string, plan: "restore" | "conflict" | "missing", when: string,
+  fileName: string, folder: string, plan: "restore" | "conflict" | "missing", when: string,
 ): Promise<"restore" | "discard"> {
   return new Promise((resolve) => {
     const m = openModal({ title: `Restore unsaved changes to ${fileName}?` });
     const msg = document.createElement("p");
-    const lead = `Glance closed before your changes from ${when} were saved`;
+    const lead = `Glance closed before your changes to this file in ${folder}, from ${when}, were saved`;
     msg.textContent = {
       restore: `${lead}. If you don't restore them, they'll be deleted.`,
       conflict: `${lead}, and the file has changed on disk since. Restoring yours leaves the file as it is until you save. Using the disk version deletes yours.`,

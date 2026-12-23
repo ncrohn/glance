@@ -28,6 +28,8 @@ const env = {
   unsaved: new Map<string, boolean>(),
   released: [] as string[],
   copies: new Map<string, Recovery>(),
+  resolved: [] as string[],
+  unreadable: new Set<string>(),
   wake: "unowned" as string,
   wakeAsked: [] as string[],
 };
@@ -51,6 +53,8 @@ function resetEnv(): void {
   env.unsaved = new Map();
   env.released = [];
   env.copies = new Map();
+  env.resolved = [];
+  env.unreadable = new Set();
   env.wake = "unowned";
   env.wakeAsked = [];
   env.version = "0.0.0-test";
@@ -72,6 +76,7 @@ vi.mock("./ipc", () => ({
   setShowInFinderEnabled: async () => {}, setDocUnsaved: async (p: string, u: boolean) => { env.unsaved.set(p, u); }, releaseDocOwner: async (p: string) => { env.released.push(p); }, wakeStatus: async (p: string) => { env.wakeAsked.push(p); return env.wake; }, revealInFinder: async () => {},
   readFile: async (p: string) => {
     await env.readGates.get(p);
+    if (env.unreadable.has(p)) throw new Error("stream did not contain valid UTF-8");
     if (!env.fs.has(p)) throw new Error("No such file or directory (os error 2)");
     return env.fs.get(p)!;
   },
@@ -80,7 +85,8 @@ vi.mock("./ipc", () => ({
     env.fs.set(p, c);
     env.writes.push([p, c]);
   },
-  watchFile: async (p: string) => { env.watched.push(p); },
+  // Like the FSEvents backend, which refuses a path that doesn't exist.
+  watchFile: async (p: string) => { if (!env.fs.has(p)) throw new Error("No path was found."); env.watched.push(p); },
   unwatchFile: async (p: string) => { env.unwatched.push(p); },
   onOpenFile: on("open-file"), onFileChanged: on("file-changed"), onFileRemoved: on("file-removed"),
   onFileError: on("file-error"),
@@ -92,7 +98,7 @@ vi.mock("./ipc", () => ({
   },
   addStoredAnnotation: storeOp, removeStoredAnnotation: storeOp,
   updateStoredAnnotation: storeOp, addStoredReply: storeOp,
-  resolveAnchors: async () => [],
+  resolveAnchors: async (text: string) => { env.resolved.push(text); return []; },
   ensureAnnotationStore: async (p: string) => { await env.storeGate; return "/store" + p; },
   watchAnnotations: async (s: string) => { env.watched.push(s); }, onAnnotationsChanged: on("annotations-changed"),
   onShowIntegrationPicker: on("x1"), listIntegrationTargets: async () => [], runIntegration: async () => [],
@@ -509,6 +515,84 @@ describe("recovery copies of unsaved edits", () => {
     expect(tabs()).toEqual([]);
     expect(env.copies.size).toBe(0);
     expect(env.fs.has("/gone.md")).toBe(false);
+  });
+
+  it("a doc restored while a quit waits is asked about too", async () => {
+    env.fs.set("/a.md", "a\n");
+    env.fs.set("/c.md", "c\n");
+    env.copies.set("/a.md", copy("/a.md", "A mine\n", "a\n"));
+    env.copies.set("/c.md", copy("/c.md", "C mine\n", "c\n"));
+    env.launch = ["/a.md", "/c.md"];
+    await boot();
+    await click("Restore");
+    await emit("quit-requested");
+    await click("Restore");
+    expect(modalText()).toContain("Save changes to a.md?");
+    await click("Don't Save");
+    expect(modalText()).toContain("Save changes to c.md?");
+    expect(env.calls).toEqual([]);
+    await click("Save");
+    expect(env.calls).toEqual(["quit"]);
+    expect(env.fs.get("/c.md")).toBe("C mine\n");
+    expect(env.fs.get("/a.md")).toBe("a\n");
+    expect(env.copies.size).toBe(0);
+  });
+
+  it("the offer names the folder, so same-named files can be told apart", async () => {
+    for (const p of ["/one/README.md", "/two/README.md"]) {
+      env.fs.set(p, "disk\n");
+      env.copies.set(p, copy(p, "mine\n", "disk\n"));
+    }
+    env.launch = ["/one/README.md", "/two/README.md"];
+    await boot();
+    expect(modalText()).toContain("in /one,");
+    await click("Don't Restore");
+    expect([...env.copies.keys()]).toEqual(["/two/README.md"]);
+    expect(modalText()).toContain("in /two,");
+  });
+
+  it("Save asks first when a restored doc's deleted file has come back", async () => {
+    env.copies.set("/gone.md", copy("/gone.md", "mine\n", "old\n"));
+    await boot();
+    await click("Restore");
+    env.fs.set("/gone.md", "came back\n");
+    await emit("menu-save");
+    expect(modalText()).toContain("changed on disk while you have unsaved edits");
+    expect(env.fs.get("/gone.md")).toBe("came back\n");
+    expect(env.watched).toContain("/gone.md");
+    await click("Keep mine");
+    expect(env.copies.has("/gone.md")).toBe(true);
+    await emit("menu-save");
+    expect(env.fs.get("/gone.md")).toBe("mine\n");
+  });
+
+  it("Save won't replace a file that came back unreadable", async () => {
+    env.copies.set("/gone.md", copy("/gone.md", "mine\n", "old\n"));
+    await boot();
+    await click("Restore");
+    env.unreadable.add("/gone.md");
+    await emit("menu-save");
+    expect(modalText()).toContain("Glance can't read it");
+    expect(env.writes).toEqual([]);
+    expect(isDirtyTab("/gone.md")).toBe(true);
+  });
+
+  it("comments are placed against the restored text", async () => {
+    env.fs.set("/a.md", "a\n");
+    env.annotations.set("/a.md", [annotation("n1")]);
+    env.copies.set("/a.md", copy("/a.md", "new line\n\na\n", "a\n"));
+    env.launch = ["/a.md"];
+    await boot();
+    await click("Restore");
+    expect(env.resolved[env.resolved.length - 1]).toBe("new line\n\na\n");
+  });
+
+  it("a copy whose file can't be read is mentioned at launch and kept", async () => {
+    env.unreadable.add("/a.md");
+    env.copies.set("/a.md", copy("/a.md", "mine\n", "a\n"));
+    await boot();
+    expect(modalText()).toContain("kept unsaved changes to a file it can't read now: /a.md");
+    expect(env.copies.has("/a.md")).toBe(true);
   });
 
   it("a copy that matches the file is dropped without asking", async () => {
