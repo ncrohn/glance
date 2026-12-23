@@ -115,7 +115,10 @@ describe("store", () => {
     // The text may be from before the file became unreadable.
     expect(applyDiskChange(s, "/a.md", "old").docs[0].unreadable).toBe(true);
     expect(setUnreadable(s, "/a.md", false).docs[0].unreadable).toBe(false);
-    expect(markRemoved(s, "/a.md").docs[0].unreadable).toBe(false);
+    const gone = markRemoved(s, "/a.md");
+    expect(gone.docs[0].unreadable).toBe(false);
+    expect(setUnreadable(gone, "/a.md", false).docs[0].existsOnDisk).toBe(false);
+    expect(setUnreadable(gone, "/a.md", true).docs[0].existsOnDisk).toBe(true);
   });
 
   it("markRemoved sets existsOnDisk=false on the matching doc, leaves others untouched", () => {

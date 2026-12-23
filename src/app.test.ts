@@ -765,6 +765,63 @@ describe("saving over a file that became unreadable", () => {
     expect(modalText()).toContain(PROMPT);
   });
 
+  it("a save pressed during the close prompt doesn't stop the close", async () => {
+    await emit("close-active-tab");
+    await emit("menu-save");
+    await click("Save");
+    await click("Replace");
+    expect(env.writes).toEqual([["/a.md", "MINE hello\n"]]);
+    expect(tabs()).toEqual([]);
+  });
+
+  it("a save pressed during the quit prompt doesn't stop the quit; Cancel does", async () => {
+    await emit("quit-requested");
+    await emit("menu-save");
+    await click("Save");
+    await click("Cancel");
+    expect(env.calls).toEqual([]);
+    await emit("quit-requested");
+    await emit("menu-save");
+    await click("Save");
+    await click("Replace");
+    expect(env.writes).toEqual([["/a.md", "MINE hello\n"]]);
+    expect(env.calls).toEqual(["quit"]);
+  });
+
+  it("closing without saving takes the prompt away with the tab", async () => {
+    await emit("close-active-tab");
+    await emit("menu-save");
+    await click("Don't Save");
+    expect(tabs()).toEqual([]);
+    expect(modalCount()).toBe(0);
+    expect(env.fs.get("/a.md")).toBe(OTHERS);
+  });
+
+  it("a deleted file that comes back unreadable is no longer shown as deleted, and Save asks", async () => {
+    await emit("file-removed", "/a.md");
+    expect(document.querySelector("#tabs .removed")).not.toBeNull();
+    await unreadable();
+    expect(document.querySelector("#tabs .removed")).toBeNull();
+    await emit("menu-save");
+    expect(modalText()).toContain(PROMPT);
+  });
+
+  it("a file that turns readable during a write that fails ends the asking", async () => {
+    await emit("menu-save");
+    let fail!: (reason: string) => void;
+    env.writeGate = new Promise<void>((_, reject) => { fail = reject; });
+    await click("Replace");
+    await diskChange("/a.md", "theirs\n");
+    fail("disk full");
+    await flush();
+    env.writeGate = null;
+    await click("Keep mine");
+    await click("OK");
+    await emit("menu-save");
+    expect(modalCount()).toBe(0);
+    expect(env.fs.get("/a.md")).toBe("MINE hello\n");
+  });
+
   it("closing the tab forgets it", async () => {
     await emit("close-active-tab");
     await click("Don't Save");
