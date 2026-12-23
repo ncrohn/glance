@@ -25,6 +25,31 @@ export interface Annotation {
   // Thread under the note: Claude's resolution notes and questions, the
   // user's answers. Stores written before replies existed omit the key.
   replies?: Reply[];
+  // Claude's cards that ask or warn. A decision's `options` list the
+  // recommended one first; the user answers with a reply.
+  kind?: "decision" | "risk";
+  options?: string[];
+  // "plan" on a card read from a plan's own text.
+  source?: string;
+}
+
+/** Who the thread is waiting to hear from is the other one. */
+export function lastAuthor(a: Annotation): "user" | "claude" {
+  const replies = a.replies ?? [];
+  return replies.length ? replies[replies.length - 1].author : a.author;
+}
+
+/** The option the user last picked, or null: unanswered, or answered in words. */
+export function pickedOption(a: Annotation): string | null {
+  const mine = (a.replies ?? []).filter((r) => r.author === "user");
+  const last = mine.length ? mine[mine.length - 1].text : null;
+  return last != null && (a.options ?? []).includes(last) ? last : null;
+}
+
+/** An open decision waiting on the user. A pick stands when Claude replies; after
+ *  words, which may have been a question, it is the user's turn again. */
+export function isUndecided(a: Annotation): boolean {
+  return a.kind === "decision" && a.status === "open" && lastAuthor(a) === "claude" && pickedOption(a) == null;
 }
 
 export interface Reply {

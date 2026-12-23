@@ -1686,6 +1686,23 @@ body.rail-resizing #rail { transition: none; }
 }
 /* Reply thread under the note: Claude's resolution notes and questions, the
    user's answers, and the inline box for typing one. */
+.note-card.kind-decision { border: 1px solid var(--accent-line); background: var(--accent-tint); margin-bottom: 6px; }
+.note-card.kind-risk { border-left: 3px solid var(--accent); border-radius: 0 6px 6px 0; }
+.note-card.kind-decision .note-text, .note-card.kind-risk .note-text { -webkit-line-clamp: unset; }
+.note-options { display: flex; flex-direction: column; gap: 4px; }
+.note-option {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 8px;
+  padding: 6px 9px; border-radius: 6px; text-align: left;
+  border: 1px solid var(--border); background: var(--surface); color: var(--ink);
+  font: 500 12.5px/1.35 var(--font-ui); cursor: pointer;
+}
+.note-option:hover:not(:disabled) { border-color: var(--accent); }
+.note-option:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.note-option[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--bg); }
+.note-option:disabled { cursor: default; }
+.note-option:disabled:not([aria-pressed="true"]) { opacity: 0.5; }
+.note-option-hint { flex: 0 0 auto; font: 600 10px/1 var(--font-mono); color: var(--faint); }
+.note-option[aria-pressed="true"] .note-option-hint { color: inherit; }
 .note-replies { display: flex; flex-direction: column; gap: 4px; margin-left: 10px; border-left: 2px solid var(--border); padding-left: 8px; }
 .note-replies:empty { display: none; }
 .note-reply { font-size: 12.5px; line-height: 1.4; }

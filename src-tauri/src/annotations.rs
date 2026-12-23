@@ -640,6 +640,8 @@ mod tests {
             resolved_by: None,
             resolved_at: None,
             replies: Vec::new(),
+            kind: None,
+            options: Vec::new(),
             extra: Default::default(),
         }
     }

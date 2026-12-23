@@ -94,8 +94,10 @@ All paths are derived from the running app's binary location, not this source ch
 When Claude Code finishes a plan and Glance is running, Glance comes to the front with the plan open and a bar along the bottom. If macOS keeps Glance in the background, its Dock icon bounces instead. Edit it or comment on it, then pick one:
 
 - **Approve** saves your edits and lets Claude start. Any open comments go along with it.
-- **Send back** saves your edits and gives Claude your comments. The revised plan comes back to the same tab.
+- **Send back** saves your edits and gives Claude your comments. The revised plan comes back to the same tab, with Claude's answers on your comments.
 - **Answer in Claude** saves your edits and hands the plan to Claude's own approval prompt. Your comments stay in Glance, so Claude won't see them. Closing the tab also hands the plan back.
+
+Claude lists the choices it made and what could go wrong in two sections of the plan, `## Decisions for you` and `## Risks`. Glance pins them above your comments. Click an option to answer a decision, or reply in your own words. If you approve with a decision unanswered, Claude goes with its recommendation. Approving closes the decisions, and each unanswered one says which option Claude took. You can only pick an option while Claude is waiting on the plan.
 
 Claude's own prompt also appears when Glance isn't running, when you quit it, or after 29 minutes without an answer. Turn this off with **Glance ▸ Review Claude's plans in Glance**.
 
@@ -118,7 +120,7 @@ While plan review is on, Claude Code's `/plan` sidebar (wide fullscreen terminal
 | `get_annotation` | Fetch one annotation by id with its current line range, quoted text, replies, and three lines of context before and after (`context.before` / `context.after`). |
 | `reply_annotation` | Append a Claude reply to an annotation's thread without resolving it. |
 | `resolve_annotation` | Mark an annotation resolved after applying the change; an optional `note` is appended to the thread as Claude's reply. |
-| `add_annotation` | Attach a one-line note to a verbatim `quote` from the file as a Claude-authored pointer. Fails if the quote is not in the file; returns the stored view with its `number`. |
+| `add_annotation` | Attach a one-line note to a verbatim `quote` from the file as a Claude-authored pointer. `kind: "decision"` with 2 to 4 `options` (recommendation first) makes it a question answered with a click; `kind: "risk"` makes it a warning. Both are pinned above the other comments. Fails if the quote is not in the file; returns the stored view with its `number`. |
 
 Every view carries `number`, the stable number Glance shows in the rail and gutter, so Claude can say "comment 3" instead of quoting an id, and `replies`, the thread under the note.
 
